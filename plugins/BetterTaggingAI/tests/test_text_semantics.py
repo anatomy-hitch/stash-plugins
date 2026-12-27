@@ -30,6 +30,21 @@ class FakeStash:
         return {"imageUpdate": {"id": "1"}}
 
 
+class FakeSceneStash:
+    def __init__(self, scenes):
+        self.scenes = scenes
+        self.updates = []
+
+    def call(self, query, variables=None):
+        if "filter: {per_page: 0}" in query:
+            return {"findScenes": {"count": len(self.scenes)}}
+        if "findScenes(filter: $f)" in query:
+            page = (variables["f"]["page"] - 1) * variables["f"]["per_page"]
+            return {"findScenes": {"scenes": self.scenes[page:page + variables["f"]["per_page"]]}}
+        self.updates.append(variables["input"])
+        return {"sceneUpdate": {"id": variables["input"]["id"]}}
+
+
 def _image(iid, caption, tags=()):
     return {"id": str(iid), "title": "image %s" % iid,
             "tags": [{"id": str(t), "name": "tag %s" % t} for t in tags],
@@ -144,6 +159,85 @@ class TextSemanticsTests(unittest.TestCase):
                              {("caption_raw", "42"), ("scene_transcript", "scene_transcript:42")})
         finally:
             db.close()
+
+    def test_scene_transcription_skips_existing_and_saves_one_transcript_field(self):
+        scenes = [
+            {"id": "1", "title": "to transcribe", "files": [{"path": "/video/1.mp4", "duration": 30}],
+             "custom_fields": {"transcript": ""}},
+            {"id": "2", "title": "already done", "files": [{"path": "/video/2.mp4", "duration": 20}],
+             "custom_fields": {"transcript": "existing transcript"}},
+            {"id": "3", "title": "no media", "files": [], "custom_fields": {}},
+        ]
+        stash = FakeSceneStash(scenes)
+        import btt_core as core
+        completed = __import__("subprocess").CompletedProcess([], 0, b"flac bytes", b"")
+        with patch.object(core, "ffmpeg_path", return_value="ffmpeg"), \
+             patch.object(ts, "_require_transcriber", return_value=("http://ocr", "tiny")), \
+             patch.object(ts.subprocess, "run", return_value=completed), \
+             patch.object(ts, "_transcribe_audio", return_value=("words from audio", "en")) as transcribe:
+            result = ts.transcribe_scene_audio(stash, self.cfg, self.plugin_dir)
+
+        self.assertEqual(result["done"], 1)
+        self.assertEqual(result["skipped"], 2)
+        self.assertEqual(len(stash.updates), 1)
+        self.assertEqual(stash.updates[0]["id"], "1")
+        self.assertEqual(stash.updates[0]["custom_fields"],
+                         {"partial": {"transcript": "words from audio", "transcript_lang": "en"}})
+        transcribe.assert_called_once_with("http://ocr", b"flac bytes", 30.0)
+
+    def test_scene_transcription_failure_leaves_scene_retryable(self):
+        stash = FakeSceneStash([{"id": "9", "title": "failure", "files": [{"path": "/video/9.mp4", "duration": 5}],
+                                 "custom_fields": {}}])
+        import btt_core as core
+        completed = __import__("subprocess").CompletedProcess([], 0, b"flac bytes", b"")
+        with patch.object(core, "ffmpeg_path", return_value="ffmpeg"), \
+             patch.object(ts, "_require_transcriber", return_value=("http://ocr", "base")), \
+             patch.object(ts.subprocess, "run", return_value=completed), \
+             patch.object(ts, "_transcribe_audio", side_effect=RuntimeError("model unavailable")):
+            result = ts.transcribe_scene_audio(stash, self.cfg, self.plugin_dir)
+
+        self.assertEqual(result["failed"], 1)
+        self.assertEqual(stash.updates, [])
+
+    def test_scene_transcription_reports_silent_media_without_writing(self):
+        stash = FakeSceneStash([{"id": "10", "title": "silent", "files": [{"path": "/video/10.mp4", "duration": 5}],
+                                 "custom_fields": {}}])
+        import btt_core as core
+        completed = __import__("subprocess").CompletedProcess([], 1, b"", b"Stream map '0:a:0' matches no streams.")
+        with patch.object(core, "ffmpeg_path", return_value="ffmpeg"), \
+             patch.object(ts, "_require_transcriber", return_value=("http://ocr", "base")), \
+             patch.object(ts.subprocess, "run", return_value=completed):
+            result = ts.transcribe_scene_audio(stash, self.cfg, self.plugin_dir)
+
+        self.assertEqual(result["no_audio"], 1)
+        self.assertEqual(stash.updates, [])
+
+    def test_transcription_estimate_counts_only_untranscribed_scenes(self):
+        import btt_core as core
+        stash = FakeSceneStash([
+            {"id": "1", "files": [{"path": "/video/1.mp4", "duration": 601}], "custom_fields": {}},
+            {"id": "2", "files": [{"path": "/video/2.mp4", "duration": 300}],
+             "custom_fields": {"transcript": "already done"}},
+            {"id": "3", "files": [], "custom_fields": {}},
+        ])
+        self.assertEqual(core._transcription_task_estimate(stash), (1, 601.0))
+
+    def test_transcription_task_uses_existing_long_task_threshold(self):
+        import btt_core as core
+        cfg = {"ai": {"night_jobs": {"order": []}, "night_time": "03:00"}}
+        with patch.object(core, "settings", return_value=cfg), \
+             patch.object(core, "_task_needs", return_value=[]), \
+             patch.object(core, "_transcription_task_estimate", return_value=(1, 595.0)):
+            long_result = core.run_task_check(None, self.plugin_dir, "Text Semantics: transcribe scene audio")
+        with patch.object(core, "settings", return_value=cfg), \
+             patch.object(core, "_task_needs", return_value=[]), \
+             patch.object(core, "_transcription_task_estimate", return_value=(1, 594.0)):
+            short_result = core.run_task_check(None, self.plugin_dir, "Text Semantics: transcribe scene audio")
+
+        self.assertEqual(long_result["seconds"], 600)
+        self.assertTrue(long_result["long"])
+        self.assertEqual(short_result["seconds"], 599)
+        self.assertFalse(short_result["long"])
 
     def test_cjk_length_gate_counts_non_whitespace_characters(self):
         self.assertTrue(ts._eligible_caption("日本語" * 10, 30))

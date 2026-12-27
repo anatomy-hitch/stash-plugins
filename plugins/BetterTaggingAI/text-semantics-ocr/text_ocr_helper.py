@@ -3,7 +3,9 @@ import base64
 import json
 import os
 import sys
+import tempfile
 import threading
+import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 if sys.stdout is None or sys.stderr is None:
@@ -27,6 +29,61 @@ if "--port" in sys.argv:
 MAX_BODY = 256 * 1024 * 1024
 ENGINE = RapidOCR()
 ENGINE_LOCK = threading.Lock()
+ASR_MODEL_SIZE = "tiny"
+ASR_ENGINE = None
+ASR_LOCK = threading.Lock()
+
+
+def _asr_ready():
+    try:
+        import faster_whisper  # noqa: F401
+        return True
+    except Exception:
+        return False
+
+
+def _detect_language(text):
+    value = str(text or "").strip()
+    if len(value) < 10:
+        return ""
+    try:
+        return detect(value)
+    except LangDetectException:
+        return ""
+
+
+def _prepare_pyav_compatibility():
+    """Drop Faster-Whisper's optional metadata_errors kw when newer PyAV rejects it."""
+    import av
+
+    original_open = av.open
+    try:
+        container = original_open(os.devnull, mode="r", metadata_errors="ignore")
+    except TypeError as exc:
+        if "metadata_errors" not in str(exc):
+            raise
+
+        def open_compatible(*args, **kwargs):
+            kwargs.pop("metadata_errors", None)
+            return original_open(*args, **kwargs)
+
+        av.open = open_compatible
+        print("text-semantics-ocr: PyAV does not support metadata_errors; using its default metadata handling.",
+              flush=True)
+    except Exception:
+        # PyAV accepted the argument and rejected the empty null device as media.
+        pass
+    else:
+        container.close()
+
+
+def _transcriber():
+    global ASR_ENGINE
+    if ASR_ENGINE is None:
+        _prepare_pyav_compatibility()
+        from faster_whisper import WhisperModel
+        ASR_ENGINE = WhisperModel(ASR_MODEL_SIZE, device="cpu", compute_type="int8")
+    return ASR_ENGINE
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -46,6 +103,8 @@ class Handler(BaseHTTPRequestHandler):
             import rapidocr
             self.send_json(200, {"ok": True, "rapidocr": True,
                                  "langdetect": True,
+                                 "faster_whisper": _asr_ready(),
+                                 "asr_model": ASR_MODEL_SIZE,
                                  "version": str(getattr(rapidocr, "__version__", "installed"))})
         else:
             self.send_json(404, {"error": "not found"})
@@ -60,16 +119,41 @@ class Handler(BaseHTTPRequestHandler):
                 texts = request.get("texts")
                 if not isinstance(texts, list):
                     raise ValueError("texts must be a list")
-                languages = []
-                for text in texts:
-                    try:
-                        value = str(text or "").strip()
-                        languages.append(detect(value) if len(value) >= 10 else "")
-                    except LangDetectException:
-                        languages.append("")
+                languages = [_detect_language(text) for text in texts]
                 return self.send_json(200, {"languages": languages})
             except Exception as exc:
                 return self.send_json(400, {"error": str(exc)})
+        if self.path == "/transcribe":
+            length = int(self.headers.get("Content-Length", "0"))
+            if length <= 0 or length > MAX_BODY:
+                return self.send_json(413, {"error": "audio is empty or too large"})
+            path = None
+            try:
+                with tempfile.NamedTemporaryFile(prefix="text-asr-", suffix=".flac", delete=False) as audio_file:
+                    path = audio_file.name
+                    remaining = length
+                    while remaining:
+                        chunk = self.rfile.read(min(1024 * 1024, remaining))
+                        if not chunk:
+                            raise ValueError("audio upload ended before its declared length")
+                        audio_file.write(chunk)
+                        remaining -= len(chunk)
+                with ASR_LOCK:
+                    engine = _transcriber()
+                    segments, info = engine.transcribe(path, beam_size=5, vad_filter=True)
+                    text = "".join(segment.text for segment in segments).strip()
+                language = _detect_language(text) or str(info.language or "")
+                return self.send_json(200, {"text": text, "language": language})
+            except Exception as exc:
+                self.log_message("transcription failed: %s", exc)
+                traceback.print_exc()
+                return self.send_json(500, {"error": str(exc)})
+            finally:
+                if path:
+                    try:
+                        os.unlink(path)
+                    except OSError:
+                        pass
         if self.path != "/ocr":
             return self.send_json(404, {"error": "not found"})
         length = int(self.headers.get("Content-Length", "0"))

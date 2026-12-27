@@ -15,6 +15,7 @@ import math
 import os
 import random
 import sqlite3
+import shutil
 import subprocess
 import sys
 import time
@@ -204,7 +205,7 @@ def _require_rapidocr(cfg):
     raise RuntimeError("Text Semantics is disabled because its isolated RapidOCR service is unavailable at %s. Install and start it with text-semantics-ocr/setup.ps1 on Windows or sh text-semantics-ocr/setup.sh on macOS/Linux (%s)." % (url, reason))
 
 
-def _report_progress(done, total, label, found=None):
+def _report_progress(done, total, label, found=None, unit="image", found_label="images with text"):
     try:
         import btt_core
         btt_core.progress(done / total if total else 1.0)
@@ -212,8 +213,8 @@ def _report_progress(done, total, label, found=None):
         pass
     now = time.monotonic()
     if done == 1 or now - getattr(_report_progress, "last_log", 0) >= 10:
-        detail = "; %d images with text found so far" % found if found is not None else ""
-        _log("info", "%s: working on image %d of %d%s." % (label, done, total, detail))
+        detail = "; %d %s so far" % (found, found_label) if found is not None else ""
+        _log("info", "%s: working on %s %d of %d%s." % (label, unit, done, total, detail))
         _report_progress.last_log = now
 
 
@@ -448,7 +449,7 @@ class _TranslationQueue:
                 self.failed += 1
                 _log("warning", "Image %s: couldn't save cached caption translation: %s" % (iid, exc))
             return
-        if lang.split("-")[0] == self.target.lower().split("-")[0]:
+        if _language_code(lang) == self.target:
             future = self.pool.submit(lambda: caption)
         else:
             future = self.pool.submit(self._translate, caption, lang)
@@ -523,6 +524,72 @@ def preview_caption_translations(stash, cfg, plugin_dir, limit=10):
     _log("info", "Caption translation preview finished: %d translated, %d failed. No data was saved." %
          (succeeded, failed))
     return {"translated": succeeded, "failed": failed}
+
+
+class _SceneTranslationQueue:
+    """Translate scene transcripts using the same model, target, and bounded workers as caption translation."""
+    def __init__(self, stash, cfg, db, target):
+        self.stash, self.cfg, self.db = stash, cfg, db
+        self.target = _language_code(target or "en")
+        self.target_key = self.target
+        self.model = str(cfg["ai"].get("model") or "gemma3:4b").strip()
+        self.pool = concurrent.futures.ThreadPoolExecutor(max_workers=2, thread_name_prefix="transcript-translation")
+        self.pending = {}
+        self.translated = self.cached = self.failed = 0
+
+    def _write(self, scene_id, fields, translated):
+        if _text(fields.get("transcript_translated")) != translated:
+            self.stash.call("mutation($input: SceneUpdateInput!) { sceneUpdate(input: $input) { id } }",
+                            {"input": {"id": str(scene_id),
+                                       "custom_fields": {"partial": {"transcript_translated": translated}}}})
+
+    def _save(self, future, item):
+        scene_id, title, transcript, fields, digest, source_language = item
+        try:
+            translated = future.result()
+            self.db.execute("INSERT OR REPLACE INTO translations(hash,target,text,model) VALUES(?,?,?,?)",
+                            (digest, self.target_key, translated, self.model))
+            self.db.commit()
+            self._write(scene_id, fields, translated)
+            self.translated += 1
+        except Exception as exc:
+            self.failed += 1
+            _log("warning", "Scene %s (%s): transcript translation failed (%s -> %s): %s" %
+                 (scene_id, title or "", source_language, self.target, exc))
+
+    def drain(self, wait=False):
+        if not self.pending:
+            return
+        if wait:
+            done, _ = concurrent.futures.wait(self.pending, return_when=concurrent.futures.FIRST_COMPLETED)
+        else:
+            done = {future for future in self.pending if future.done()}
+        for future in done:
+            self._save(future, self.pending.pop(future))
+
+    def submit(self, scene_id, title, transcript, source_language, fields):
+        digest = hashlib.sha256(transcript.encode("utf-8")).hexdigest()
+        cached = self.db.execute("SELECT text,model FROM translations WHERE hash=? AND target=?",
+                                 (digest, self.target_key)).fetchone()
+        if cached and cached[1] == self.model:
+            try:
+                self._write(scene_id, fields, cached[0])
+                self.cached += 1
+            except Exception as exc:
+                self.failed += 1
+                _log("warning", "Scene %s (%s): couldn't save cached transcript translation: %s" %
+                     (scene_id, title or "", exc))
+            return
+        future = self.pool.submit(_translate_text, self.cfg, self.model, self.target,
+                                  transcript, source_language)
+        self.pending[future] = (scene_id, title, transcript, fields, digest, source_language)
+        if len(self.pending) >= 8:
+            self.drain(wait=True)
+
+    def close(self):
+        while self.pending:
+            self.drain(wait=True)
+        self.pool.shutdown(wait=True)
 
 
 def _sync_text_extracted_field(stash, item_id, fields, has_text):
@@ -665,6 +732,223 @@ def extract_image_text(stash, cfg, plugin_dir, *, overwrite=False):
             "translated": translation_queue.translated if translation_queue else 0,
             "translation_skipped": translation_queue.skipped if translation_queue else 0,
             "translation_failed": translation_queue.failed if translation_queue else 0}
+
+
+def _require_transcriber(cfg):
+    url = cfg["ai"].get("text_ocr_url", "http://127.0.0.1:11536").rstrip("/")
+    try:
+        health = _json(url + "/health", timeout=5)
+        if health.get("ok") and health.get("faster_whisper"):
+            return url, str(health.get("asr_model") or "tiny")
+        reason = "service does not report Faster-Whisper installed"
+    except Exception as exc:
+        reason = str(exc)
+    raise RuntimeError("Audio transcription needs Faster-Whisper in the Text Semantics OCR environment at %s. Run text-semantics-ocr/setup.ps1 on Windows or sh text-semantics-ocr/setup.sh on macOS/Linux (%s)." % (url, reason))
+
+
+def _transcribe_audio(url, audio, duration):
+    timeout = max(600, min(24 * 60 * 60, int(float(duration or 0) * 3 + 600)))
+    request = urllib.request.Request(url + "/transcribe", data=audio,
+                                     headers={"Content-Type": "audio/flac"})
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            result = json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="replace")
+        try:
+            detail = json.loads(body).get("error") or body
+        except (ValueError, AttributeError):
+            detail = body or str(exc)
+        raise RuntimeError("Text Semantics OCR transcription failed (HTTP %d): %s" %
+                           (exc.code, str(detail)[:1000])) from exc
+    if result.get("error"):
+        raise RuntimeError(result["error"])
+    return _text(result.get("text")), _text(result.get("language"))
+
+
+def _custom_field_map(value):
+    if isinstance(value, list):
+        return {row.get("name"): row.get("value") for row in value if isinstance(row, dict)}
+    return value if isinstance(value, dict) else {}
+
+
+def _ffprobe_path(ffmpeg):
+    """Find ffprobe beside Stash's ffmpeg, or on PATH; it is an optional fast audio check."""
+    binary = "ffprobe.exe" if os.path.basename(ffmpeg).lower().endswith(".exe") else "ffprobe"
+    sibling = os.path.join(os.path.dirname(os.path.abspath(ffmpeg)), binary)
+    return sibling if os.path.isfile(sibling) else shutil.which(binary)
+
+
+def _has_audio_stream(ffprobe, path):
+    """Return True/False when ffprobe can inspect the file, else None to use FFmpeg fallback."""
+    if not ffprobe:
+        return None
+    try:
+        proc = subprocess.run(
+            [ffprobe, "-v", "error", "-select_streams", "a:0", "-show_entries", "stream=codec_type",
+             "-of", "csv=p=0", path], capture_output=True, timeout=30)
+        if proc.returncode != 0:
+            return None
+        return bool(proc.stdout.strip())
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def transcribe_scene_audio(stash, cfg, plugin_dir, *, preview=False, limit=None):
+    """Transcribe scene audio; preview mode logs excerpts without saving transcripts."""
+    url, model_size = _require_transcriber(cfg)
+    core = __import__("btt_core")
+    ffmpeg = core.ffmpeg_path(stash)
+    ffprobe = _ffprobe_path(ffmpeg)
+    total = stash.call("{ findScenes(filter: {per_page: 0}) { count } }")["findScenes"]["count"] or 0
+    page_size = 40
+    done = skipped = no_audio = failed = processed = 0
+    _report_progress.last_log = 0
+    found_label = "transcript previews logged" if preview else "transcripts saved"
+    action = "previewing up to %d scene(s)" % limit if preview and limit else "transcribing scenes"
+    _log("info", "Scene audio transcription %s with Faster-Whisper %s (CPU int8)." %
+         (action, model_size))
+    if not ffprobe:
+        _log("info", "ffprobe is unavailable; FFmpeg will detect scenes without audio during extraction.")
+    audio_candidates = 0
+    for offset in range(0, total, page_size):
+        scenes = stash.call(
+            "query($f: FindFilterType) { findScenes(filter: $f) { scenes { id title files { path duration } custom_fields } } }",
+            {"f": {"per_page": page_size, "page": offset // page_size + 1}})["findScenes"]["scenes"]
+        for scene in scenes:
+            processed += 1
+            scene_id = str(scene["id"])
+            fields = _custom_field_map(scene.get("custom_fields"))
+            if _text(fields.get("transcript")):
+                skipped += 1
+                _report_progress(processed, total, "Audio transcription", done,
+                                 unit="scene", found_label=found_label)
+                continue
+            media = (scene.get("files") or [None])[0] or {}
+            path = media.get("path")
+            duration = float(media.get("duration") or 0)
+            if not path:
+                skipped += 1
+                _report_progress(processed, total, "Audio transcription", done,
+                                 unit="scene", found_label=found_label)
+                continue
+            audio_candidates += 1
+            has_audio = _has_audio_stream(ffprobe, path)
+            if has_audio is False:
+                no_audio += 1
+                _log("info", "Scene %s (%s) has no audio stream; skipped by ffprobe." %
+                     (scene_id, scene.get("title") or ""))
+                _report_progress(processed, total, "Audio transcription", done,
+                                 unit="scene", found_label=found_label)
+                if limit is not None and audio_candidates >= limit:
+                    break
+                continue
+            try:
+                proc = subprocess.run(
+                    [ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-i", path,
+                     "-map", "0:a:0", "-vn", "-sn", "-dn", "-map_metadata", "-1", "-ac", "1", "-ar", "16000",
+                     "-c:a", "flac", "-f", "flac", "pipe:1"],
+                    capture_output=True, timeout=max(300, min(24 * 60 * 60, int(duration * 1.5 + 300))))
+                if proc.returncode != 0 or not proc.stdout:
+                    message = proc.stderr.decode(errors="replace").strip() or "ffmpeg found no audio stream"
+                    if "matches no streams" in message.lower() or "does not contain any stream" in message.lower():
+                        no_audio += 1
+                        _log("info", "Scene %s (%s) has no audio stream; skipped." % (scene_id, scene.get("title") or ""))
+                    else:
+                        failed += 1
+                        _log("warning", "Scene %s (%s): audio extraction failed: %s" %
+                             (scene_id, scene.get("title") or "", message))
+                    _report_progress(processed, total, "Audio transcription", done,
+                                     unit="scene", found_label=found_label)
+                    if limit is not None and audio_candidates >= limit:
+                        break
+                    continue
+                transcript, transcript_language = _transcribe_audio(url, proc.stdout, duration)
+                if not transcript:
+                    skipped += 1
+                    _log("info", "Scene %s (%s) produced no transcript text." %
+                         (scene_id, scene.get("title") or ""))
+                elif preview:
+                    done += 1
+                    excerpt = " ".join(transcript.split())
+                    if len(excerpt) > 240:
+                        excerpt = excerpt[:237].rstrip() + "..."
+                    _log("info", "Transcript preview for scene %s (%s; language %s): %s" %
+                         (scene_id, scene.get("title") or "", transcript_language or "unknown", excerpt))
+                else:
+                    stash.call("mutation($input: SceneUpdateInput!) { sceneUpdate(input: $input) { id } }",
+                               {"input": {"id": scene_id,
+                                          "custom_fields": {"partial": {
+                                              "transcript": transcript,
+                                              "transcript_lang": transcript_language or "",
+                                          }}}})
+                    done += 1
+            except Exception as exc:
+                failed += 1
+                _log("warning", "Scene %s (%s): transcription failed: %s" %
+                     (scene_id, scene.get("title") or "", exc))
+            _report_progress(processed, total, "Audio transcription", done,
+                             unit="scene", found_label=found_label)
+            if limit is not None and audio_candidates >= limit:
+                break
+        if limit is not None and audio_candidates >= limit:
+            break
+    if preview:
+        _log("info", "Scene audio transcription preview finished: %d transcript excerpt(s) logged; %d scene(s) already transcribed or empty; %d scene(s) without audio; %d failure(s). No transcripts were saved." %
+             (done, skipped, no_audio, failed))
+    else:
+        _log("info", "Scene audio transcription finished: %d transcript(s) saved; %d scene(s) already transcribed or empty; %d scene(s) without audio; %d failure(s)." %
+             (done, skipped, no_audio, failed))
+    return {"done": done, "skipped": skipped, "no_audio": no_audio, "failed": failed}
+
+
+@_serialize_semantic_write(2)
+def translate_scene_transcripts(stash, cfg, plugin_dir):
+    """Translate transcripts whose detected language differs from the configured target."""
+    core = __import__("btt_core")
+    text_settings = core.plugin_settings(stash, plugin_dir, core.AI_ID)
+    target = _language_code(text_settings.get("text_semantics_target_language") or "en")
+    target_key = target
+    total = stash.call("{ findScenes(filter: {per_page: 0}) { count } }")["findScenes"]["count"] or 0
+    db = _db(plugin_dir)
+    queue = _SceneTranslationQueue(stash, cfg, db, target)
+    processed = skipped_empty = skipped_language = skipped_same = 0
+    _report_progress.last_log = 0
+    _log("info", "Transcript translation starting for %d scene(s); target language: %s; Ollama model: %s." %
+         (total, target, queue.model))
+    try:
+        page_size = 100
+        for offset in range(0, total, page_size):
+            scenes = stash.call(
+                "query($f: FindFilterType) { findScenes(filter: $f) { scenes { id title custom_fields } } }",
+                {"f": {"per_page": page_size, "page": offset // page_size + 1}})["findScenes"]["scenes"]
+            for scene in scenes:
+                processed += 1
+                scene_id = str(scene["id"])
+                fields = _custom_field_map(scene.get("custom_fields"))
+                transcript = _text(fields.get("transcript"))
+                language = str(fields.get("transcript_lang") or "").strip()
+                if not transcript:
+                    skipped_empty += 1
+                elif not language:
+                    skipped_language += 1
+                elif _language_code(language) == target_key:
+                    skipped_same += 1
+                else:
+                    queue.submit(scene_id, scene.get("title") or "", transcript, language, fields)
+                queue.drain(wait=False)
+                _report_progress(processed, total, "Transcript translation",
+                                 queue.translated + queue.cached,
+                                 unit="scene", found_label="translations saved")
+    finally:
+        try:
+            queue.close()
+        finally:
+            db.close()
+    _log("info", "Transcript translation finished: %d translated, %d reused from cache, %d already in target language, %d missing transcript, %d missing language, %d failed." %
+         (queue.translated, queue.cached, skipped_same, skipped_empty, skipped_language, queue.failed))
+    return {"translated": queue.translated, "cached": queue.cached, "skipped_same": skipped_same,
+            "skipped_empty": skipped_empty, "skipped_language": skipped_language, "failed": queue.failed}
 
 
 @_serialize_semantic_write(0)
@@ -1771,7 +2055,7 @@ def _semantic_options(stash, cfg, plugin_dir, core, *, read_only=False):
     out = dict(cfg)
     out["text_semantics_translate"] = bool(raw.get("text_semantics_translate"))
     out["text_semantics_child_no_teach"] = bool(raw.get("text_semantics_child_no_teach"))
-    out["text_semantics_target_language"] = str(raw.get("text_semantics_target_language") or "en").strip()
+    out["text_semantics_target_language"] = _language_code(raw.get("text_semantics_target_language") or "en")
     def number(key, default, low, high):
         try:
             value = float(cfg.get(key, raw.get(key, default)))

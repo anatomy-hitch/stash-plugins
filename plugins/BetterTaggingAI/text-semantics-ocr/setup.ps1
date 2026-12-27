@@ -32,10 +32,10 @@ $VenvPy = Join-Path $Venv "Scripts\python.exe"
 $VenvPyw = Join-Path $Venv "Scripts\pythonw.exe"
 New-Item -ItemType Directory -Force -Path $Dest | Out-Null
 if (-not (Test-Path $VenvPy)) { & $PyExe @PyArgs -m venv $Venv; if ($LASTEXITCODE) { throw "Could not create the OCR virtual environment." } }
-Write-Host "Installing RapidOCR and its ONNX Runtime in $Venv ..."
+Write-Host "Installing RapidOCR, Faster-Whisper, and their runtimes in $Venv ..."
 & $VenvPy -m pip install -q --disable-pip-version-check --upgrade pip
 & $VenvPy -m pip install -q --disable-pip-version-check -r (Join-Path $Here "requirements.txt")
-if ($LASTEXITCODE) { throw "RapidOCR installation failed. Try Python 3.12 with: .\setup.ps1 -Python 'py -3.12'" }
+if ($LASTEXITCODE) { throw "Text Semantics OCR/transcription installation failed. Try Python 3.12 with: .\setup.ps1 -Python 'py -3.12'" }
 Copy-Item -Force (Join-Path $Here "text_ocr_helper.py") (Join-Path $Dest "text_ocr_helper.py")
 $HostName = "127.0.0.1"; if ($ListenAll) { $HostName = "0.0.0.0" }
 $HelperArgs = "`"$(Join-Path $Dest 'text_ocr_helper.py')`" --host $HostName --port $Port"
@@ -51,6 +51,6 @@ Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -and $_.CommandLin
 Start-Process -FilePath $VenvPyw -ArgumentList $HelperArgs -WorkingDirectory $Dest -WindowStyle Hidden
 $Health = $null
 for ($i = 0; $i -lt 40 -and -not $Health; $i++) { Start-Sleep -Seconds 1; try { $Health = Invoke-RestMethod "http://127.0.0.1:$Port/health" -TimeoutSec 2 } catch {} }
-if (-not $Health -or -not $Health.rapidocr) { throw "RapidOCR service did not start. Check the install in $Dest and run .\venv\Scripts\python.exe .\text_ocr_helper.py from that folder." }
-Write-Host "RapidOCR is installed in its own environment and running at http://127.0.0.1:$Port (version $($Health.version))."
+if (-not $Health -or -not $Health.rapidocr -or -not $Health.faster_whisper) { throw "Text Semantics OCR/transcription service did not start. Check the install in $Dest and run .\venv\Scripts\python.exe .\text_ocr_helper.py from that folder." }
+Write-Host "RapidOCR and Faster-Whisper (tiny) are running in their own environment at http://127.0.0.1:$Port (OCR $($Health.version)). Tiny model weights download automatically on first transcription."
 if ($ListenAll) { Write-Host "Listening on all interfaces for remote/Docker Stash." }

@@ -8,6 +8,7 @@ only bring the other plugin's changes.
 ## 2.7.3 (2026-12-27)
 
 - Shared core synchronized with Better Organizing AI Add-on 1.13.5 for log-only caption preview handling.
+- Shared transcription readiness, 10-scene preview and transcript-translation task estimates, and Faster-Whisper setup diagnostics with Better Organizing AI Add-on 1.13.5.
 
 ## 2.7.2 (2026-12-27)
 

@@ -318,6 +318,18 @@ tasks:
     description: "Reads visible writing with RapidOCR, detects its language, and stores it in caption and caption_lang. Optional translation runs alongside OCR and writes caption_translated without changing the original caption. Existing captions are kept unless overwrite_captions is on. Install or update the isolated environment with text-semantics-ocr/setup.ps1 (Windows) or text-semantics-ocr/setup.sh (macOS/Linux)."
     defaultArgs:
       mode: "text_semantics_extract"
+  - name: "Text Semantics: transcribe scene audio"
+    description: "Transcribes the first audio stream of scenes with the Faster-Whisper tiny model and saves one untimestamped transcript to the scene's transcript custom field, with its detected language in transcript_lang. Create text custom fields named transcript and transcript_lang in Stash first; existing transcripts are kept. The first run may take longer while Tiny model weights download automatically from Hugging Face; audio stays local. Run text-semantics-ocr/setup.ps1 (Windows) or text-semantics-ocr/setup.sh (macOS/Linux) to install Faster-Whisper in the OCR environment."
+    defaultArgs:
+      mode: "text_semantics_transcribe"
+  - name: "Text Semantics: translate scene transcriptions"
+    description: "Translates saved transcripts into the target language from Text Semantics settings and stores the result in transcript_translated, preserving the original. Transcripts already in the target language are skipped; transcripts without transcript_lang are skipped. Create a scene text custom field named transcript_translated first. Uses the configured Ollama AI model."
+    defaultArgs:
+      mode: "text_semantics_translate_transcripts"
+  - name: "Text Semantics: preview transcription on 10 scenes"
+    description: "Transcribes up to 10 scenes without saving changes, then prints a short transcript excerpt and detected language for each scene to the task log. Skips scenes that already have a transcript. The first run may take longer while Faster-Whisper Tiny model weights download automatically from Hugging Face."
+    defaultArgs:
+      mode: "text_semantics_transcribe_preview"
   - name: "Text Semantics: evaluate image captions for tags"
     description: "Uses embedding similarity between image captions and shrinkage-weighted tag prototypes, then queues matches under Review -> Tags (Semantics)."
     defaultArgs:
@@ -366,7 +378,7 @@ settings:
     type: NUMBER
   text_semantics_target_language:
     displayName: "Text Semantics: target language for translation"
-    description: "Two-letter ISO 639-1 language code for caption translation (for example, en, fr, or ja). Default en. The original caption is always kept."
+    description: "Two-letter ISO 639-1 language code for caption and scene transcript translation (for example, en, fr, or ja). Default en. Original text is always kept."
     type: STRING
   text_semantics_translate:
     displayName: "Text Semantics: translate extracted captions"

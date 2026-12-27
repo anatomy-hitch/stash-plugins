@@ -9,7 +9,17 @@ that plugin's changes.
 - Caption matching previews no longer write embeddings, database state, cache files, settings cache, or Stash metadata; previews only report results to task logs.
 - Added a caption translation preview that requires 10 captions with a detected language different from the target.
 - Standardized translation targets and prompts on two-letter ISO 639-1 codes.
-- Shared core changes synchronized with Better Organizing Tools 2.7.3.
+- **Text Semantics: transcribe scene audio:** added a separate Faster-Whisper task that stores one transcript per scene.
+  The OCR helper handles PyAV versions that omit Faster-Whisper's optional metadata error setting; model weights download automatically the first time.
+- Added a 10-scene transcription preview task that logs short excerpts without saving transcripts.
+- Uses ffprobe to skip scenes without audio before extracting audio; falls back to FFmpeg when ffprobe is unavailable.
+- The task skips existing transcripts, estimates remaining work from scene durations, and warns before long runs.
+- Standardized Faster-Whisper on its multilingual tiny model, now the only supported ASR model choice.
+- Transcription saves the detected language code in each scene's `transcript_lang` custom field.
+- Added a separate scene transcript translation task using the shared target language and configured Ollama model; source transcripts remain unchanged.
+- AI Setup & Troubleshooting now checks Faster-Whisper separately and gives the OCR setup command when it is unavailable, including a process-scoped PowerShell execution-policy bypass on Windows.
+- Transcription failures now include the helper's error detail in Stash's task log and the helper log.
+- Shared task checks synchronized with Better Organizing Tools 2.7.3.
 
 ## 1.13.4 (2026-12-27)
 

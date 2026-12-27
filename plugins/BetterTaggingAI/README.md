@@ -42,7 +42,7 @@ the right page.
 1. Install the plugin from this repository's source (see the [main README](../../README.md)).
 2. Install [Ollama](https://ollama.com) and run `ollama pull gemma3:4b`.
 3. Install the face helper: `sh face-helper/setup.sh` from this plugin's folder (Windows: `setup.ps1`).
-4. To use Text Semantics, install its separate RapidOCR environment from this plugin's folder:
+4. To use Text Semantics, install its separate RapidOCR and Faster-Whisper environment from this plugin's folder:
 
    **Windows (PowerShell):**
 
@@ -60,7 +60,7 @@ the right page.
    sh text-semantics-ocr/setup.sh
    ```
 
-   If Stash runs in Docker, add `--listen-all`. This creates a separate environment for RapidOCR and language detection, then starts its local service; it does not install packages into face-helper or Stash's Python. Re-run setup to add updates such as `langdetect`.
+   If Stash runs in Docker, add `--listen-all`. This creates a separate environment for RapidOCR, language detection, and Faster-Whisper, then starts its local service; it does not install packages into face-helper or Stash's Python. The Faster-Whisper tiny model weights download automatically from Hugging Face on first transcription. Re-run setup to update the environment.
 5. Open **AI setup & troubleshooting** (`/ai-setup`) and follow it.
 
 Step by step: [Getting started](../../docs/better-organizing/getting-started.md). Other computers, Windows and
@@ -76,9 +76,11 @@ graphics cards: [Models, hardware and other computers](../../docs/better-organiz
 | Gemma 3 4B | everything marked "(AI model)" | ⬇️ `ollama pull gemma3:4b` (switchable) |
 | Auto Seek's video model | AI markers and positions | ⬇️ downloaded by a task |
 
+Faster-Whisper runs in the Text Semantics OCR environment on CPU int8, using the multilingual tiny model. Its weights download from Hugging Face automatically the first time transcription runs.
+
 Why these: [Models, hardware and other computers](../../docs/better-organizing/models-and-hardware.md).
 
-## Image text and semantic tags
+## Image text, audio transcripts, and semantic tags
 
 After installing the RapidOCR service above, run **Text Semantics: extract text from images** to read writing from every attached image file. OCR runs locally in its
 own virtual environment; RapidOCR itself does not use Gemma or the face-helper. The optional translation setting uses the configured Ollama AI model. Text Semantics evaluation and preview also require
@@ -104,11 +106,25 @@ Each tag prototype is built only from eligible captions on images carrying that 
 **Text Semantics: clear local cache** clears extraction and matching caches and removes `caption`, `caption_lang`,
 `caption_translated`, and `text_extracted` from Stash images.
 
+Before using transcription, create **text custom fields for scenes** named `transcript` and `transcript_lang` in
+Stash's custom-field settings. Then run **Text Semantics: transcribe scene audio** to transcribe the first audio
+stream of each scene with an empty `transcript` field. It saves one plain transcript per scene, detects its language
+with `langdetect`, and saves the language code in `transcript_lang`. Existing transcripts are left unchanged.
+The first run needs internet access to download the Faster-Whisper tiny model; later runs use the cached model.
+Scene audio is processed locally and is not sent to Ollama or another service. The task estimates time from the
+remaining scene durations and uses the usual long-task warning. Run the 10-scene preview before transcribing a
+large library so you can check speed and transcript quality on your machine.
+Use **Text Semantics: preview transcription on 10 scenes** to try up to ten scenes without saving, and inspect a
+short transcript excerpt for each in the task log. Run **Text Semantics: translate scene transcriptions** to save
+translations in a separate scene text custom field named `transcript_translated`; it uses the shared target-language
+setting and skips transcripts already in that language. The original transcript remains unchanged. Transcription
+does not currently feed semantic tag suggestions.
+
 Text Semantics also has a **New** category under **Review > Tags (Semantics)**. It clusters eligible caption embeddings by local cosine density, using the cohesion of same-tag caption pairs to set the cutoff when enough examples are available. Candidate groups need at least twenty images and are hidden when one existing tag already covers most of the group or most images come from one gallery or folder. You can create a new tag or add the group to an existing tag using the same undoable actions as look-alike groups.
 
 ## Notes
 
-- Stash v0.31 (tested); plugin tasks use Python's standard library; ffmpeg (the one Stash uses). Text Semantics OCR has its own RapidOCR environment, which also installs `langdetect` for caption language detection.
+- Stash v0.31 (tested); plugin tasks use Python's standard library; ffmpeg (the one Stash uses). Text Semantics OCR has its own environment for RapidOCR, `langdetect`, and Faster-Whisper.
 - The code is in `btt_core.py`, shared with Better Organizing Tools, so each plugin works on its own.
 - What it keeps and what leaves your computer (nothing): [Your data](../../docs/better-organizing/your-data.md).
 - Something not working? [Troubleshooting](../../docs/better-organizing/troubleshooting.md).

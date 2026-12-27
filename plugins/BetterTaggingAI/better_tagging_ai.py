@@ -84,6 +84,25 @@ def main():
             if "custom_fields" not in image_fields or "custom_fields" not in input_fields:
                 raise c.NotReady("this Stash version does not support Image.custom_fields and imageUpdateInput.custom_fields; upgrade Stash before extracting captions")
             ts.extract_image_text(stash, cfg, plugin_dir, overwrite=cfg.get("overwrite_captions", False))
+        elif mode == "text_semantics_transcribe":
+            import text_semantics as ts
+            schema = stash.call('{ sceneType: __type(name:"Scene") { fields { name } } updateType: __type(name:"SceneUpdateInput") { inputFields { name } } }')
+            scene_fields = {x["name"] for x in schema["sceneType"]["fields"]}
+            input_fields = {x["name"] for x in schema["updateType"]["inputFields"]}
+            if "custom_fields" not in scene_fields or "custom_fields" not in input_fields:
+                raise c.NotReady("this Stash version does not support Scene.custom_fields and sceneUpdateInput.custom_fields; upgrade Stash before transcribing scenes")
+            ts.transcribe_scene_audio(stash, cfg, plugin_dir)
+        elif mode == "text_semantics_transcribe_preview":
+            import text_semantics as ts
+            ts.transcribe_scene_audio(stash, cfg, plugin_dir, preview=True, limit=10)
+        elif mode == "text_semantics_translate_transcripts":
+            import text_semantics as ts
+            schema = stash.call('{ sceneType: __type(name:"Scene") { fields { name } } updateType: __type(name:"SceneUpdateInput") { inputFields { name } } }')
+            scene_fields = {x["name"] for x in schema["sceneType"]["fields"]}
+            input_fields = {x["name"] for x in schema["updateType"]["inputFields"]}
+            if "custom_fields" not in scene_fields or "custom_fields" not in input_fields:
+                raise c.NotReady("this Stash version does not support Scene.custom_fields and sceneUpdateInput.custom_fields; upgrade Stash before translating scene transcripts")
+            ts.translate_scene_transcripts(stash, cfg, plugin_dir)
         elif mode == "text_semantics_evaluate":
             import text_semantics as ts
             ts.evaluate_captions(stash, cfg, plugin_dir)

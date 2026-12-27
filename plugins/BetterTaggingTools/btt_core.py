@@ -11127,6 +11127,9 @@ TASK_COST = {
     "better_covers": ("apple", "covers_left", 2, 0),
     "screenshot_crop": ("helper", "photos", 0, 0.02),
     "perf_details": ("ollama", "performers_no_colours", 0, 3),
+    "text_semantics_transcribe": ("transcriber ffmpeg", None, 0, 0),
+    "text_semantics_transcribe_preview": ("transcriber ffmpeg", None, 0, 0),
+    "text_semantics_translate_transcripts": ("ollama", "transcripts_to_translate", 30, 0),
 }
 
 
@@ -11193,6 +11196,25 @@ def _task_left(stash, plugin_dir, cfg, what):
         return 0, im()
     if what == "performers_no_colours":
         return 0, _count(stash, "performer", {"hair_color": {"value": "", "modifier": "IS_NULL"}})
+    if what == "transcripts_to_translate":
+        target = str(plugin_settings(stash, plugin_dir, AI_ID).get("text_semantics_target_language") or "en")
+        target_key = _task_language_code(target)
+        total = sc()
+        pending = 0
+        page_size = 100
+        for page in range(1, (total + page_size - 1) // page_size + 1):
+            scenes = stash.call(
+                "query($f: FindFilterType) { findScenes(filter: $f) { scenes { custom_fields } } }",
+                {"f": {"per_page": page_size, "page": page}})["findScenes"]["scenes"]
+            for scene in scenes:
+                fields = scene.get("custom_fields") or {}
+                if isinstance(fields, list):
+                    fields = {row.get("name"): row.get("value") for row in fields if isinstance(row, dict)}
+                transcript = str(fields.get("transcript") or "").strip()
+                language = str(fields.get("transcript_lang") or "").strip()
+                if transcript and language and _task_language_code(language) != target_key:
+                    pending += 1
+        return pending, 0
     if what == "no_marker_scenes":
         return sc({"has_markers": "false"}), 0
     if what == "ai_marker_scenes":
@@ -11230,6 +11252,36 @@ def _task_left(stash, plugin_dir, cfg, what):
     return 0, 0
 
 
+def _task_language_code(value):
+    return str(value or "").strip().lower().replace("_", "-").split("-", 1)[0]
+
+
+def _transcription_task_estimate(stash, limit=None):
+    """Return scenes still needing transcripts and their total media duration."""
+    total = _count(stash, "scene")
+    page_size = 100
+    remaining = audio_seconds = 0
+    for page in range(1, (total + page_size - 1) // page_size + 1):
+        result = stash.call(
+            "query($f: FindFilterType) { findScenes(filter: $f) { scenes { files { path duration } custom_fields } } }",
+            {"f": {"per_page": page_size, "page": page}})["findScenes"]["scenes"]
+        for scene in result:
+            fields = scene.get("custom_fields") or {}
+            if isinstance(fields, list):
+                fields = {row.get("name"): row.get("value") for row in fields if isinstance(row, dict)}
+            if str(fields.get("transcript") or "").strip():
+                continue
+            media = (scene.get("files") or [None])[0] or {}
+            if not media.get("path"):
+                continue
+            remaining += 1
+            with contextlib.suppress(TypeError, ValueError):
+                audio_seconds += max(0.0, float(media.get("duration") or 0))
+            if limit is not None and remaining >= limit:
+                return remaining, audio_seconds
+    return remaining, audio_seconds
+
+
 def _task_needs(stash, plugin_dir, cfg, needs):
     """[{"what", "ok", "fix"}] for TASK_COST's needs (quick checks)."""
     ai, out = cfg["ai"], []
@@ -11255,6 +11307,22 @@ def _task_needs(stash, plugin_dir, cfg, needs):
                 out.append({"what": "Apple's picture scores (the face helper on a Mac)", "ok": bool(health.get("apple")),
                             "fix": "" if health.get("apple") else ("This needs the face helper running on a Mac (Apple's aesthetics score)."
                                                                     if health else f"Start the face helper on a Mac (it should answer at {ai['face_url']}).")})
+        elif need == "transcriber":
+            health = {}
+            with contextlib.suppress(Exception):
+                with urllib.request.urlopen(ai["text_ocr_url"] + "/health", timeout=4) as resp:
+                    health = json.loads(resp.read())
+            ready = bool(health.get("ok") and health.get("faster_whisper"))
+            out.append({"what": "The Text Semantics OCR service with Faster-Whisper",
+                        "ok": ready,
+                        "fix": "" if ready else "Install or update the isolated environment with text-semantics-ocr/setup.ps1 (Windows) or sh text-semantics-ocr/setup.sh (macOS/Linux), then start the service."})
+        elif need == "ffmpeg":
+            try:
+                ffmpeg_path(stash)
+                ready, fix = True, ""
+            except Exception:
+                ready, fix = False, "Set Stash's FFmpeg path under Settings → System → Application paths."
+            out.append({"what": "Stash's FFmpeg", "ok": ready, "fix": fix})
         elif need == "video":
             ok = _video_model_ready(video_model_dir(plugin_dir))
             out.append({"what": "The video model", "ok": ok,
@@ -11292,7 +11360,14 @@ def run_task_check(stash, plugin_dir, task):
             scenes, items = _task_left(stash, plugin_dir, cfg, what)
             out.update(scenes=scenes, items=items, seconds=round(scenes * per_scene + items * per_item))
             out["noun"] = ("performers" if what.startswith("performers") else "tags" if what.startswith("tags")
-                           else "markers" if what == "markers" else "photos")
+                           else "markers" if what == "markers" else "scenes" if what == "transcripts_to_translate" else "photos")
+    if mode in ("text_semantics_transcribe", "text_semantics_transcribe_preview"):
+        with contextlib.suppress(Exception):
+            limit = 10 if mode == "text_semantics_transcribe_preview" else None
+            scenes, audio_seconds = _transcription_task_estimate(stash, limit=limit)
+            # Base runs on CPU int8; estimate at real-time speed plus a small
+            # per-scene allowance for FFmpeg and helper overhead.
+            out.update(scenes=scenes, items=0, seconds=round(audio_seconds + scenes * 5), noun="scenes")
     out["long"] = out["seconds"] >= TASK_LONG
     order = cfg["ai"]["night_jobs"]["order"]
     out["nightly"] = any(i.get("plugin") == AI_ID and i.get("task") == task for i in order)
@@ -18207,6 +18282,11 @@ def run_diagnose(stash, plugin_dir):
 
     if PLUGIN_ID == AI_ID:
         # OCR is an optional, isolated service: its absence only disables extraction.
+        ocr = {}
+        if host_os(env0) == "windows":
+            ocr_setup = "From the BetterTaggingAI plugin folder, run: powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\\text-semantics-ocr\\setup.ps1" + (" -ListenAll" if docker else "") + ". The execution-policy bypass applies only to that PowerShell process."
+        else:
+            ocr_setup = "From the BetterTaggingAI plugin folder, run: sh text-semantics-ocr/setup.sh" + (" --listen-all" if docker else "") + "."
         try:
             ocr = _get_json(ai["text_ocr_url"] + "/health", timeout=4)
             if ocr.get("rapidocr"):
@@ -18218,6 +18298,17 @@ def run_diagnose(stash, plugin_dir):
         except Exception:
             out.append(_check("Text Semantics", "RapidOCR service", "info", "Not installed or not running; text extraction is unavailable.",
                               "Install the separate OCR environment with text-semantics-ocr/setup.ps1 on Windows or sh text-semantics-ocr/setup.sh on macOS/Linux."))
+
+        if ocr.get("faster_whisper"):
+            out.append(_check("Text Semantics", "Faster-Whisper", "ok",
+                              f"Installed in the OCR environment; service answers at {ai['text_ocr_url']} (model {ocr.get('asr_model', 'tiny')})."))
+        else:
+            if ocr.get("ok"):
+                detail = "The OCR service is running, but Faster-Whisper is not installed or this service needs updating."
+            else:
+                detail = f"The Text Semantics OCR service is not running or reachable at {ai['text_ocr_url']}; transcription is unavailable."
+            out.append(_check("Text Semantics", "Faster-Whisper", "fail", detail,
+                              ocr_setup + " Run it on the computer hosting the OCR service, then make sure the service is running."))
 
         # Text semantics uses Ollama embeddings independently of OCR.
         embedding_step = "checking Ollama's installed models"

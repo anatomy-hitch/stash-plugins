@@ -27,7 +27,7 @@ mkdir -p "$DEST"
 "$PYTHON" -m venv "$DEST/venv"
 "$DEST/venv/bin/python" -m pip install -q --disable-pip-version-check --upgrade pip
 "$DEST/venv/bin/python" -m pip install -q --disable-pip-version-check -r "$HERE/requirements.txt" || {
-  echo "RapidOCR installation failed with $($PYTHON --version). Try PYTHON=python3.12 sh setup.sh"; exit 1;
+  echo "Text Semantics OCR/transcription installation failed with $($PYTHON --version). Try PYTHON=python3.12 sh setup.sh"; exit 1;
 }
 cp "$HERE/text_ocr_helper.py" "$DEST/text_ocr_helper.py"
 pkill -f "$DEST/text_ocr_helper.py" 2>/dev/null || true
@@ -51,5 +51,5 @@ PL
 elif [ "$START" -eq 1 ]; then
   nohup env TEXT_OCR_HOST="$HOST" TEXT_OCR_PORT="$PORT" "$DEST/venv/bin/python" "$DEST/text_ocr_helper.py" >>"$DEST/text-semantics-ocr.log" 2>&1 </dev/null &
 fi
-echo "RapidOCR has its own environment at $DEST/venv."
+echo "RapidOCR and Faster-Whisper (tiny) have their own environment at $DEST/venv. Tiny model weights download automatically on first transcription."
 if [ "$START" -eq 1 ]; then echo "Check it: curl http://127.0.0.1:$PORT/health"; else echo "Start it with: TEXT_OCR_HOST=$HOST TEXT_OCR_PORT=$PORT $DEST/venv/bin/python $DEST/text_ocr_helper.py"; fi

@@ -51,5 +51,5 @@ PL
 elif [ "$START" -eq 1 ]; then
   nohup env TEXT_OCR_HOST="$HOST" TEXT_OCR_PORT="$PORT" "$DEST/venv/bin/python" "$DEST/text_ocr_helper.py" >>"$DEST/text-semantics-ocr.log" 2>&1 </dev/null &
 fi
-echo "RapidOCR and Faster-Whisper (tiny) have their own environment at $DEST/venv. Tiny model weights download automatically on first transcription."
+echo "RapidOCR and Faster-Whisper (base) have their own environment at $DEST/venv. Base model weights download automatically on first transcription."
 if [ "$START" -eq 1 ]; then echo "Check it: curl http://127.0.0.1:$PORT/health"; else echo "Start it with: TEXT_OCR_HOST=$HOST TEXT_OCR_PORT=$PORT $DEST/venv/bin/python $DEST/text_ocr_helper.py"; fi

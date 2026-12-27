@@ -29,7 +29,7 @@ if "--port" in sys.argv:
 MAX_BODY = 256 * 1024 * 1024
 ENGINE = RapidOCR()
 ENGINE_LOCK = threading.Lock()
-ASR_MODEL_SIZE = "tiny"
+ASR_MODEL_SIZE = "base"
 ASR_ENGINE = None
 ASR_WORKERS = 1
 ASR_INIT_LOCK = threading.Lock()

@@ -114,6 +114,14 @@ def main():
             if "custom_fields" not in scene_fields or "custom_fields" not in input_fields:
                 raise c.NotReady("this Stash version does not support Scene.custom_fields and sceneUpdateInput.custom_fields; upgrade Stash before translating scene transcripts")
             ts.translate_scene_transcripts(stash, cfg, plugin_dir)
+        elif mode == "text_semantics_clear_transcriptions":
+            import text_semantics as ts
+            schema = stash.call('{ sceneType: __type(name:"Scene") { fields { name } } updateType: __type(name:"SceneUpdateInput") { inputFields { name } } }')
+            scene_fields = {x["name"] for x in schema["sceneType"]["fields"]}
+            input_fields = {x["name"] for x in schema["updateType"]["inputFields"]}
+            if "custom_fields" not in scene_fields or "custom_fields" not in input_fields:
+                raise c.NotReady("this Stash version does not support Scene.custom_fields and sceneUpdateInput.custom_fields; upgrade Stash before clearing scene transcripts")
+            ts.clear_transcription_cache(stash, plugin_dir)
         elif mode == "text_semantics_evaluate":
             import text_semantics as ts
             ts.evaluate_captions(stash, cfg, plugin_dir)

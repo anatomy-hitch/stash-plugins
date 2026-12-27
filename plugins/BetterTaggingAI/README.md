@@ -60,7 +60,7 @@ the right page.
    sh text-semantics-ocr/setup.sh
    ```
 
-   If Stash runs in Docker, add `--listen-all`. This creates a separate environment for RapidOCR, language detection, and Faster-Whisper, then starts its local service; it does not install packages into face-helper or Stash's Python. The Faster-Whisper tiny model weights download automatically from Hugging Face on first transcription. Re-run setup to update the environment.
+   If Stash runs in Docker, add `--listen-all`. This creates a separate environment for RapidOCR, language detection, and Faster-Whisper, then starts its local service; it does not install packages into face-helper or Stash's Python. The Faster-Whisper base model weights download automatically from Hugging Face on first transcription. Re-run setup to update the environment.
 5. Open **AI setup & troubleshooting** (`/ai-setup`) and follow it.
 
 Step by step: [Getting started](../../docs/better-organizing/getting-started.md). Other computers, Windows and
@@ -76,7 +76,7 @@ graphics cards: [Models, hardware and other computers](../../docs/better-organiz
 | Gemma 3 4B | everything marked "(AI model)" | ⬇️ `ollama pull gemma3:4b` (switchable) |
 | Auto Seek's video model | AI markers and positions | ⬇️ downloaded by a task |
 
-Faster-Whisper runs in the Text Semantics OCR environment on CPU int8, using the multilingual tiny model. Its weights download from Hugging Face automatically the first time transcription runs.
+Faster-Whisper runs in the Text Semantics OCR environment on CPU int8, using the multilingual base model. Its weights download from Hugging Face automatically the first time transcription runs.
 
 Why these: [Models, hardware and other computers](../../docs/better-organizing/models-and-hardware.md).
 
@@ -106,16 +106,20 @@ Each tag prototype is built only from eligible captions on images carrying that 
 **Text Semantics: clear local cache** clears extraction and matching caches and removes `caption`, `caption_lang`,
 `caption_translated`, and `text_extracted` from Stash images.
 
-Before using transcription, create **text custom fields for scenes** named `transcript` and `transcript_lang` in
-Stash's custom-field settings. Then run **Text Semantics: transcribe scene audio** to transcribe the first audio
-stream of each scene with an empty `transcript` field. It saves one plain transcript per scene, detects its language
-with `langdetect`, and saves the language code in `transcript_lang`. Existing transcripts are left unchanged.
-The first run needs internet access to download the Faster-Whisper tiny model; later runs use the cached model.
+Before using transcription, create **scene custom fields** named `transcript`, `transcript_lang`, and the Boolean
+`audio_transcribed` in Stash's custom-field settings. Then run **Text Semantics: transcribe scene audio** to transcribe
+the first audio stream of each scene with an empty `transcript` field. It saves one plain transcript per scene,
+detects its language with `langdetect`, saves the language code in `transcript_lang`, and keeps `audio_transcribed`
+aligned with whether the transcript contains text. Existing transcripts are left unchanged unless
+**Text Semantics: overwrite existing transcriptions** is enabled. The first run needs internet access to download the
+Faster-Whisper base model; later runs use the cached model.
 Scene audio is processed locally and is not sent to Ollama or another service. The task estimates time from the
 remaining scene durations and uses the usual long-task warning. Run the 10-scene preview before transcribing a
 large library so you can check speed and transcript quality on your machine.
 Use **Text Semantics: preview transcription on 10 scenes** to try up to ten scenes without saving, and inspect a
-short transcript excerpt for each in the task log. Run **Text Semantics: translate scene transcriptions** to save
+short transcript excerpt for each in the task log. **Text Semantics: clear audio transcription cache** removes
+transcripts and their language, translated text, and `audio_transcribed` fields from scenes, and clears the local
+transcript-translation cache. Run **Text Semantics: translate scene transcriptions** to save
 translations in a separate scene text custom field named `transcript_translated`; it uses the shared target-language
 setting and skips transcripts already in that language. The original transcript remains unchanged. Transcription
 does not currently feed semantic tag suggestions.

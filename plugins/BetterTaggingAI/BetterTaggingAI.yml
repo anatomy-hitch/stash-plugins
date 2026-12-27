@@ -319,15 +319,19 @@ tasks:
     defaultArgs:
       mode: "text_semantics_extract"
   - name: "Text Semantics: transcribe scene audio"
-    description: "Transcribes the first audio stream of scenes with the Faster-Whisper tiny model and saves one untimestamped transcript to the scene's transcript custom field, with its detected language in transcript_lang. Create text custom fields named transcript and transcript_lang in Stash first; existing transcripts are kept. When Text Semantics transcript translation is enabled, also translates detected non-target-language transcripts into transcript_translated. The first run may take longer while Tiny model weights download automatically from Hugging Face; audio stays local. Run text-semantics-ocr/setup.ps1 (Windows) or text-semantics-ocr/setup.sh (macOS/Linux) to install Faster-Whisper in the OCR environment."
+    description: "Transcribes the first audio stream of scenes with the Faster-Whisper base model and saves one untimestamped transcript to the scene's transcript custom field, with its detected language in transcript_lang and a matching audio_transcribed boolean. Create scene custom fields named transcript, transcript_lang, and audio_transcribed (Boolean) in Stash first. Existing transcripts are kept unless Text Semantics: overwrite existing transcriptions is enabled. The task updates audio_transcribed to match whether transcript contains text, including marking existing transcripts without rerunning them. When Text Semantics transcript translation is enabled, it also translates newly saved non-target-language transcripts into transcript_translated. The first run may take longer while Base model weights download automatically from Hugging Face; audio stays local. Run text-semantics-ocr/setup.ps1 (Windows) or text-semantics-ocr/setup.sh (macOS/Linux) to install Faster-Whisper in the OCR environment."
     defaultArgs:
       mode: "text_semantics_transcribe"
   - name: "Text Semantics: translate scene transcriptions"
     description: "Translates saved transcripts into the target language from Text Semantics settings and stores the result in transcript_translated, preserving the original. Transcripts already in the target language are skipped; transcripts without transcript_lang are skipped. This task can be run manually regardless of the automatic transcript translation setting. Create a scene text custom field named transcript_translated first. Uses the configured Ollama AI model."
     defaultArgs:
       mode: "text_semantics_translate_transcripts"
+  - name: "Text Semantics: clear audio transcription cache"
+    description: "Deletes saved scene transcripts and their detected language, translated transcript, and audio_transcribed fields. Also clears local transcript translation cache entries; image captions and their saved translations are kept."
+    defaultArgs:
+      mode: "text_semantics_clear_transcriptions"
   - name: "Text Semantics: preview transcription on 10 scenes (no changes)"
-    description: "Transcribes up to 10 scenes without saving changes, then prints a short transcript excerpt and detected language for each scene to the task log. Skips scenes that already have a transcript. The first run may take longer while Faster-Whisper Tiny model weights download automatically from Hugging Face."
+    description: "Transcribes up to 10 scenes without saving changes, then prints a short transcript excerpt and detected language for each scene to the task log. Skips scenes that already have a transcript. The first run may take longer while Faster-Whisper Base model weights download automatically from Hugging Face."
     defaultArgs:
       mode: "text_semantics_transcribe_preview"
   - name: "Text Semantics: preview transcript translations on 10 scenes (no changes)"
@@ -391,6 +395,10 @@ settings:
   text_semantics_translate_transcripts:
     displayName: "Text Semantics: translate transcribed audio"
     description: "When enabled, the scene audio transcription task also translates each newly saved non-target-language transcript into transcript_translated. Off by default. The separate transcript translation task remains available to process saved transcripts manually."
+    type: BOOLEAN
+  text_semantics_overwrite_transcripts:
+    displayName: "Text Semantics: overwrite existing transcriptions"
+    description: "Off by default. When on, scene audio transcription replaces existing transcript text when it successfully produces a new transcript."
     type: BOOLEAN
   overwrite_captions:
     displayName: "Text Semantics: overwrite existing captions"

@@ -52,5 +52,5 @@ Start-Process -FilePath $VenvPyw -ArgumentList $HelperArgs -WorkingDirectory $De
 $Health = $null
 for ($i = 0; $i -lt 40 -and -not $Health; $i++) { Start-Sleep -Seconds 1; try { $Health = Invoke-RestMethod "http://127.0.0.1:$Port/health" -TimeoutSec 2 } catch {} }
 if (-not $Health -or -not $Health.rapidocr -or -not $Health.faster_whisper) { throw "Text Semantics OCR/transcription service did not start. Check the install in $Dest and run .\venv\Scripts\python.exe .\text_ocr_helper.py from that folder." }
-Write-Host "RapidOCR and Faster-Whisper (tiny) are running in their own environment at http://127.0.0.1:$Port (OCR $($Health.version)). Tiny model weights download automatically on first transcription."
+Write-Host "RapidOCR and Faster-Whisper (base) are running in their own environment at http://127.0.0.1:$Port (OCR $($Health.version)). Base model weights download automatically on first transcription."
 if ($ListenAll) { Write-Host "Listening on all interfaces for remote/Docker Stash." }

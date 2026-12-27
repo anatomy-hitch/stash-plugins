@@ -124,6 +124,7 @@ _DB_SCHEMA = """
       CREATE TABLE IF NOT EXISTS extraction(item_id TEXT PRIMARY KEY, text TEXT, lang TEXT, model TEXT, fingerprint TEXT);
       CREATE TABLE IF NOT EXISTS textless(item_id TEXT, fingerprint TEXT, model TEXT, PRIMARY KEY(item_id,fingerprint,model));
       CREATE TABLE IF NOT EXISTS translations(hash TEXT, target TEXT, text TEXT, model TEXT, PRIMARY KEY(hash,target));
+      CREATE TABLE IF NOT EXISTS transcript_translations(hash TEXT, target TEXT, text TEXT, model TEXT, PRIMARY KEY(hash,target));
       CREATE TABLE IF NOT EXISTS evaluated(item_id TEXT, hash TEXT, model TEXT, digest TEXT, timings TEXT, PRIMARY KEY(item_id,hash,model,digest));
       CREATE TABLE IF NOT EXISTS suggestions(item_id TEXT, tag_id TEXT, tier TEXT, rationale TEXT, lang TEXT, model TEXT, digest TEXT, embedding_model TEXT, cosine REAL, PRIMARY KEY(item_id,tag_id));
       CREATE TABLE IF NOT EXISTS semantic_scores(
@@ -490,7 +491,7 @@ class _SceneTranslationQueue:
         scene_id, title, transcript, fields, digest, source_language = item
         try:
             translated = future.result()
-            self.db.execute("INSERT OR REPLACE INTO translations(hash,target,text,model) VALUES(?,?,?,?)",
+            self.db.execute("INSERT OR REPLACE INTO transcript_translations(hash,target,text,model) VALUES(?,?,?,?)",
                             (digest, self.target_key, translated, self.model))
             self.db.commit()
             self._write(scene_id, fields, translated)
@@ -512,8 +513,13 @@ class _SceneTranslationQueue:
 
     def submit(self, scene_id, title, transcript, source_language, fields):
         digest = hashlib.sha256(transcript.encode("utf-8")).hexdigest()
-        cached = self.db.execute("SELECT text,model FROM translations WHERE hash=? AND target=?",
+        cached = self.db.execute("SELECT text,model FROM transcript_translations WHERE hash=? AND target=?",
                                  (digest, self.target_key)).fetchone()
+        if not cached:
+            # Read the legacy shared cache once; future transcript cache rows
+            # stay separate from caption translations and can be cleared alone.
+            cached = self.db.execute("SELECT text,model FROM translations WHERE hash=? AND target=?",
+                                     (digest, self.target_key)).fetchone()
         if cached and cached[1] == self.model:
             try:
                 self._write(scene_id, fields, cached[0])
@@ -682,7 +688,7 @@ def _require_transcriber(cfg):
     try:
         health = _json(url + "/health", timeout=5)
         if health.get("ok") and health.get("faster_whisper"):
-            return url, str(health.get("asr_model") or "tiny")
+            return url, str(health.get("asr_model") or "base")
         reason = "service does not report Faster-Whisper installed"
     except Exception as exc:
         reason = str(exc)
@@ -746,6 +752,26 @@ def _custom_field_map(value):
     return value if isinstance(value, dict) else {}
 
 
+def _sync_audio_transcribed_flag(stash, scene, has_transcript):
+    """Keep the scene boolean aligned with the saved transcript value."""
+    fields = _custom_field_map(scene.get("custom_fields"))
+    current = fields.get("audio_transcribed")
+    desired = bool(has_transcript)
+    if "audio_transcribed" in fields and current is not None and _field_true(current) == desired:
+        return True
+    try:
+        stash.call("mutation($input: SceneUpdateInput!) { sceneUpdate(input: $input) { id } }",
+                   {"input": {"id": str(scene["id"]),
+                              "custom_fields": {"partial": {"audio_transcribed": desired}}}})
+        fields["audio_transcribed"] = desired
+        scene["custom_fields"] = fields
+        return True
+    except Exception as exc:
+        _log("warning", "Scene %s (%s): couldn't update audio_transcribed: %s" %
+             (scene.get("id"), scene.get("title") or "", exc))
+        return False
+
+
 def _ffprobe_path(ffmpeg):
     """Find ffprobe beside Stash's ffmpeg, or on PATH; it is an optional fast audio check."""
     binary = "ffprobe.exe" if os.path.basename(ffmpeg).lower().endswith(".exe") else "ffprobe"
@@ -770,8 +796,11 @@ def _has_audio_stream(ffprobe, path):
 
 def transcribe_scene_audio(stash, cfg, plugin_dir, *, preview=False, limit=None):
     """Transcribe scene audio; preview mode logs excerpts without saving transcripts."""
-    url, model_size = _require_transcriber(cfg)
+    url = None
+    model_size = "base"
     core = __import__("btt_core")
+    overwrite_transcripts = (not preview and _field_true(
+        core.plugin_settings(stash, plugin_dir, core.AI_ID).get("text_semantics_overwrite_transcripts")))
     ffmpeg = core.ffmpeg_path(stash)
     ffprobe = _ffprobe_path(ffmpeg)
     parallel_tasks = _scene_transcription_parallelism(stash)
@@ -794,16 +823,23 @@ def transcribe_scene_audio(stash, cfg, plugin_dir, *, preview=False, limit=None)
         scene_id = str(scene["id"])
         title = scene.get("title") or ""
         kind = result.get("kind")
+        original_transcript = _text(_custom_field_map(scene.get("custom_fields")).get("transcript"))
         if kind == "no_audio":
             no_audio += 1
             _log("info", "Scene %s (%s) has no audio stream; skipped." % (scene_id, title))
+            if not preview and not _sync_audio_transcribed_flag(stash, scene, bool(original_transcript)):
+                failed += 1
         elif kind == "error":
             failed += 1
             _log("warning", "Scene %s (%s): transcription failed: %s" %
                  (scene_id, title, result.get("error") or "unknown error"))
+            if not preview:
+                _sync_audio_transcribed_flag(stash, scene, bool(original_transcript))
         elif kind == "empty":
             skipped += 1
             _log("info", "Scene %s (%s) produced no transcript text." % (scene_id, title))
+            if not preview and not _sync_audio_transcribed_flag(stash, scene, bool(original_transcript)):
+                failed += 1
         else:
             transcript = result["text"]
             transcript_language = result.get("language") or ""
@@ -821,12 +857,19 @@ def transcribe_scene_audio(stash, cfg, plugin_dir, *, preview=False, limit=None)
                                           "custom_fields": {"partial": {
                                               "transcript": transcript,
                                               "transcript_lang": transcript_language,
+                                              "audio_transcribed": True,
                                           }}}})
                     done += 1
+                    updated_fields = _custom_field_map(scene.get("custom_fields"))
+                    updated_fields.update({"transcript": transcript,
+                                           "transcript_lang": transcript_language,
+                                           "audio_transcribed": True})
+                    scene["custom_fields"] = updated_fields
                 except Exception as exc:
                     failed += 1
                     _log("warning", "Scene %s (%s): transcript could not be saved: %s" %
                          (scene_id, title, exc))
+                    _sync_audio_transcribed_flag(stash, scene, bool(original_transcript))
         processed += 1
         _report_progress(processed, total, "Audio transcription", done,
                          unit="scene", found_label=found_label)
@@ -855,7 +898,10 @@ def transcribe_scene_audio(stash, cfg, plugin_dir, *, preview=False, limit=None)
             for scene in scenes:
                 scene_id = str(scene["id"])
                 fields = _custom_field_map(scene.get("custom_fields"))
-                if _text(fields.get("transcript")):
+                existing_transcript = _text(fields.get("transcript"))
+                if existing_transcript and (preview or not overwrite_transcripts):
+                    if not preview and not _sync_audio_transcribed_flag(stash, scene, True):
+                        failed += 1
                     skipped += 1
                     processed += 1
                     _report_progress(processed, total, "Audio transcription", done,
@@ -865,6 +911,8 @@ def transcribe_scene_audio(stash, cfg, plugin_dir, *, preview=False, limit=None)
                 path = media.get("path")
                 duration = float(media.get("duration") or 0)
                 if not path:
+                    if not preview and not _sync_audio_transcribed_flag(stash, scene, bool(existing_transcript)):
+                        failed += 1
                     skipped += 1
                     processed += 1
                     _report_progress(processed, total, "Audio transcription", done,
@@ -874,6 +922,8 @@ def transcribe_scene_audio(stash, cfg, plugin_dir, *, preview=False, limit=None)
                 has_audio = _has_audio_stream(ffprobe, path)
                 if has_audio is False:
                     no_audio += 1
+                    if not preview and not _sync_audio_transcribed_flag(stash, scene, bool(existing_transcript)):
+                        failed += 1
                     processed += 1
                     _log("info", "Scene %s (%s) has no audio stream; skipped by ffprobe." %
                          (scene_id, scene.get("title") or ""))
@@ -883,17 +933,29 @@ def transcribe_scene_audio(stash, cfg, plugin_dir, *, preview=False, limit=None)
                         break
                     continue
 
+                initialized_serially = False
                 if executor is None:
+                    if url is None:
+                        url, model_size = _require_transcriber(cfg)
                     _log("info", "Preparing Faster-Whisper %s before starting scene workers. The first run may take longer while model weights download; this happens once on a single thread." % model_size)
                     try:
-                        _json(url + "/asr/warmup", {"workers": parallel_tasks}, timeout=1800)
+                        warmup = _json(url + "/asr/warmup", {"workers": parallel_tasks}, timeout=1800)
+                        if not warmup.get("ok"):
+                            raise RuntimeError(warmup.get("error") or "helper did not confirm model readiness")
+                    except urllib.error.HTTPError as exc:
+                        if exc.code != 404:
+                            raise RuntimeError("HTTP %d from model warmup endpoint" % exc.code) from exc
+                        _log("warning", "The running Text Semantics helper does not support /asr/warmup. Initializing Faster-Whisper by transcribing this first scene serially; restart the helper after updating its files to enable parallel model workers.")
+                        record_result(scene, _transcribe_scene_worker(url, ffmpeg, path, duration))
+                        initialized_serially = True
                     except Exception as exc:
                         raise RuntimeError("Could not prepare the Faster-Whisper model before parallel transcription: %s" % exc) from exc
                     executor = concurrent.futures.ThreadPoolExecutor(max_workers=parallel_tasks)
 
-                pending[executor.submit(_transcribe_scene_worker, url, ffmpeg, path, duration)] = scene
-                if len(pending) >= parallel_tasks:
-                    collect_completed(wait_for_one=True)
+                if not initialized_serially:
+                    pending[executor.submit(_transcribe_scene_worker, url, ffmpeg, path, duration)] = scene
+                    if len(pending) >= parallel_tasks:
+                        collect_completed(wait_for_one=True)
                 if limit is not None and audio_candidates >= limit:
                     break
             if limit is not None and audio_candidates >= limit:
@@ -1052,6 +1114,64 @@ def clear_cache(plugin_dir):
         return counts
     finally:
         db.close()
+
+
+@_serialize_semantic_write(1)
+def clear_transcription_cache(stash, plugin_dir):
+    """Remove scene transcript fields and their local translation cache rows."""
+    total = stash.call("{ findScenes(filter: {per_page: 0}) { count } }")["findScenes"]["count"] or 0
+    page_size = 100
+    processed = cleared = failed = 0
+    legacy_translation_hashes = set()
+    scenes_to_clear = []
+    _report_progress.last_log = 0
+    for offset in range(0, total, page_size):
+        scenes = stash.call(
+            "query($f: FindFilterType) { findScenes(filter: $f) { scenes { id title custom_fields } } }",
+            {"f": {"per_page": page_size, "page": offset // page_size + 1}})["findScenes"]["scenes"]
+        for scene in scenes:
+            fields = _custom_field_map(scene.get("custom_fields"))
+            remove = [name for name in ("transcript", "transcript_lang", "transcript_translated",
+                                        "audio_transcribed") if name in fields]
+            if remove:
+                scenes_to_clear.append((scene, fields, remove))
+
+    for scene, fields, remove in scenes_to_clear:
+        processed += 1
+        try:
+            stash.call("mutation($input: SceneUpdateInput!) { sceneUpdate(input: $input) { id } }",
+                       {"input": {"id": str(scene["id"]),
+                                  "custom_fields": {"remove": remove}}})
+            cleared += 1
+            transcript = _text(fields.get("transcript"))
+            if transcript:
+                legacy_translation_hashes.add(hashlib.sha256(transcript.encode("utf-8")).hexdigest())
+        except Exception as exc:
+            failed += 1
+            _log("warning", "Scene %s (%s): couldn't clear transcription fields: %s" %
+                 (scene.get("id"), scene.get("title") or "", exc))
+        _report_progress(processed, len(scenes_to_clear), "Clear audio transcription cache", cleared,
+                         unit="scene", found_label="scene(s) cleared")
+
+    db = _db(plugin_dir)
+    try:
+        db.execute("BEGIN IMMEDIATE")
+        transcript_translation_rows = db.execute(
+            "SELECT COUNT(*) FROM transcript_translations").fetchone()[0]
+        db.execute("DELETE FROM transcript_translations")
+        legacy_rows = 0
+        for digest in legacy_translation_hashes:
+            cursor = db.execute("DELETE FROM translations WHERE hash=?", (digest,))
+            legacy_rows += max(0, cursor.rowcount)
+        db.commit()
+    finally:
+        db.close()
+    result = {"scenes_cleared": cleared, "scenes_failed": failed,
+              "transcript_translation_cache": transcript_translation_rows,
+              "legacy_translation_cache": legacy_rows}
+    _log("info", "Audio transcription cache cleared: %d scene(s) cleared, %d scene(s) failed; %d transcript translation cache row(s) and %d legacy shared translation cache row(s) removed." %
+         (cleared, failed, transcript_translation_rows, legacy_rows))
+    return result
 
 
 def _live_semantic_image_tags(stash, core, db, progress_cb=None):

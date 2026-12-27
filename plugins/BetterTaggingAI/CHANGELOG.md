@@ -4,6 +4,13 @@ Newest first. Versions are what Stash shows under Settings → Plugins. The add-
 (`btt_core.py`) with [Better Organizing Tools](../BetterTaggingTools), so some versions only bring
 that plugin's changes.
 
+## 1.13.6 (2026-12-27)
+
+- Text Semantics previews now avoid Stash updates, local cache writes, settings cache writes, and other persistent plugin data; results go to task logs only.
+- Added caption and transcript translation previews that require at least 10 items with a detected non-target language.
+- Added an off-by-default setting to translate scene transcripts after audio transcription.
+- Shared core changes synchronized with Better Organizing Tools 2.7.4.
+
 ## 1.13.5 (2026-12-27)
 
 - Caption matching previews no longer write embeddings, database state, cache files, settings cache, or Stash metadata; previews only report results to task logs.

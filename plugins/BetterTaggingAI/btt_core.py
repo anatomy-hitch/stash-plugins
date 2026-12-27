@@ -564,6 +564,7 @@ def settings(stash, plugin_dir=None):
         "tag_matching_language": (text_settings.get("tag_matching_language")
                                    if "tag_matching_language" in text_settings else "en"),
         "overwrite_captions": bool(text_settings.get("overwrite_captions")),
+        "text_semantics_translate_transcripts": bool(text_settings.get("text_semantics_translate_transcripts")),
         "clear_stash_caption_fields": bool(text_settings.get("clear_stash_caption_fields")),
         "text_semantics_max_dimension": min(8192, num("text_semantics_max_dimension", 512, 256)),
         "text_semantics_min_characters": num("text_semantics_min_characters", 30, 1),

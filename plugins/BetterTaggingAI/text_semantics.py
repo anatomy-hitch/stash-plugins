@@ -173,6 +173,8 @@ def _db(plugin_dir, *, read_only=False):
         db.execute("PRAGMA busy_timeout=180000")
         return db
     if read_only:
+        # A first-run preview gets an empty, temporary schema without creating
+        # the persistent plugin directory or database file.
         db = sqlite3.connect(":memory:")
         db.executescript(_DB_SCHEMA)
         return db
@@ -463,67 +465,6 @@ class _TranslationQueue:
         while self.pending:
             self.drain(wait=True)
         self.pool.shutdown(wait=True)
-
-
-def preview_caption_translations(stash, cfg, plugin_dir, limit=10):
-    """Log sample caption translations only; do not change Stash or local data."""
-    core = __import__("btt_core")
-    settings = core.plugin_settings(stash, None, core.AI_ID)
-    target = _language_code(settings.get("text_semantics_target_language") or "en")
-    total = stash.call("{ findImages(filter: {per_page: 0}) { count } }")["findImages"]["count"] or 0
-    selected = []
-    page_size = 100
-    for page in range(1, (total + page_size - 1) // page_size + 1):
-        images = stash.call(
-            "query($f: FindFilterType) { findImages(filter: $f) { images { id title custom_fields } } }",
-            {"f": {"per_page": page_size, "page": page}})["findImages"]["images"]
-        for image in images:
-            fields = image.get("custom_fields") or {}
-            if isinstance(fields, list):
-                fields = {field.get("name"): field.get("value") for field in fields if isinstance(field, dict)}
-            caption = _text(fields.get("caption"))
-            language = str(fields.get("caption_lang") or "").strip()
-            try:
-                language_key = _language_code(language)
-            except ValueError:
-                language_key = ""
-            if caption and language_key and language_key != target:
-                selected.append((image, caption, language))
-                if len(selected) == limit:
-                    break
-        if len(selected) == limit:
-            break
-    if len(selected) < limit:
-        raise RuntimeError("Caption translation preview needs %d captions with detected languages different from target %s; found %d. No translation requests were sent." %
-                           (limit, target, len(selected)))
-
-    model = str(cfg["ai"].get("model") or "gemma3:4b").strip()
-    _log("info", "Caption translation preview starting for %d captions; target language: %s; Ollama model: %s. Nothing will be saved." %
-         (len(selected), target, model))
-    succeeded = failed = 0
-    for image, caption, language in selected:
-        sample = caption[:2000]
-        if len(caption) > len(sample):
-            sample = sample.rsplit(" ", 1)[0] + "…"
-        try:
-            translated = _translate_text(cfg, model, target, sample, language)
-            source_excerpt = " ".join(sample.split())
-            translated_excerpt = " ".join(translated.split())
-            if len(source_excerpt) > 180:
-                source_excerpt = source_excerpt[:177].rstrip() + "..."
-            if len(translated_excerpt) > 180:
-                translated_excerpt = translated_excerpt[:177].rstrip() + "..."
-            _log("info", "Caption translation preview %s (%s; %s -> %s): source: %s | translation: %s" %
-                 (image.get("id"), image.get("title") or "", language, target,
-                  source_excerpt, translated_excerpt))
-            succeeded += 1
-        except Exception as exc:
-            failed += 1
-            _log("warning", "Caption translation preview %s (%s): failed (%s -> %s): %s" %
-                 (image.get("id"), image.get("title") or "", language, target, exc))
-    _log("info", "Caption translation preview finished: %d translated, %d failed. No data was saved." %
-         (succeeded, failed))
-    return {"translated": succeeded, "failed": failed}
 
 
 class _SceneTranslationQueue:
@@ -949,6 +890,82 @@ def translate_scene_transcripts(stash, cfg, plugin_dir):
          (queue.translated, queue.cached, skipped_same, skipped_empty, skipped_language, queue.failed))
     return {"translated": queue.translated, "cached": queue.cached, "skipped_same": skipped_same,
             "skipped_empty": skipped_empty, "skipped_language": skipped_language, "failed": queue.failed}
+
+
+def _translation_preview_items(stash, kind, target, limit=10):
+    target_key = _language_code(target)
+    field_name, language_name = ("caption", "caption_lang") if kind == "image" else ("transcript", "transcript_lang")
+    query_name = "findImages" if kind == "image" else "findScenes"
+    plural = "images" if kind == "image" else "scenes"
+    total = stash.call("{ %s(filter: {per_page: 0}) { count } }" % query_name)[query_name]["count"] or 0
+    selected = []
+    page_size = 100
+    for page in range(1, (total + page_size - 1) // page_size + 1):
+        query = "query($f: FindFilterType) { %s(filter: $f) { %s { id title custom_fields } } }" % (query_name, plural)
+        rows = stash.call(query, {"f": {"per_page": page_size, "page": page}})[query_name][plural]
+        for row in rows:
+            fields = _custom_field_map(row.get("custom_fields"))
+            content = _text(fields.get(field_name))
+            language = str(fields.get(language_name) or "").strip()
+            try:
+                language_key = _language_code(language)
+            except ValueError:
+                language_key = ""
+            if content and language_key and language_key != target_key:
+                selected.append((row, content, language))
+                if len(selected) >= limit:
+                    return selected
+    return selected
+
+
+def _preview_translation(stash, cfg, plugin_dir, kind, limit=10):
+    core = __import__("btt_core")
+    settings = core.plugin_settings(stash, None, core.AI_ID)
+    target = _language_code(settings.get("text_semantics_target_language") or "en")
+    items = _translation_preview_items(stash, kind, target, limit)
+    label = "captions" if kind == "image" else "transcriptions"
+    if len(items) < limit:
+        raise RuntimeError("Translation preview needs %d %s with detected languages different from target %s; found %d. No translation requests were sent." %
+                           (limit, label, target, len(items)))
+    model = str(cfg["ai"].get("model") or "gemma3:4b").strip()
+    _log("info", "%s translation preview starting for %d %s; target language: %s; Ollama model: %s. Nothing will be saved." %
+         (label.capitalize(), len(items), label, target, model))
+    succeeded = failed = 0
+    for row, source_text, source_language in items:
+        # Transcripts can be long. Translate a bounded leading sample so this
+        # quality check stays responsive and never writes a partial translation.
+        sample = source_text[:2000]
+        if len(source_text) > len(sample):
+            sample = sample.rsplit(" ", 1)[0] + "…"
+        try:
+            translated = _translate_text(cfg, model, target, sample, source_language)
+            succeeded += 1
+            source_excerpt = " ".join(sample.split())
+            translated_excerpt = " ".join(translated.split())
+            if len(source_excerpt) > 180:
+                source_excerpt = source_excerpt[:177].rstrip() + "..."
+            if len(translated_excerpt) > 180:
+                translated_excerpt = translated_excerpt[:177].rstrip() + "..."
+            _log("info", "Translation preview %s (%s; %s -> %s): source: %s | translation: %s" %
+                 (row.get("id"), row.get("title") or "", source_language, target,
+                  source_excerpt, translated_excerpt))
+        except Exception as exc:
+            failed += 1
+            _log("warning", "Translation preview %s (%s): failed (%s -> %s): %s" %
+                 (row.get("id"), row.get("title") or "", source_language, target, exc))
+    _log("info", "%s translation preview finished: %d translated, %d failed. No data was saved." %
+         (label.capitalize(), succeeded, failed))
+    return {"translated": succeeded, "failed": failed}
+
+
+def preview_caption_translations(stash, cfg, plugin_dir, limit=10):
+    """Log sample caption translations only; do not change Stash or local data."""
+    return _preview_translation(stash, cfg, plugin_dir, "image", limit)
+
+
+def preview_transcript_translations(stash, cfg, plugin_dir, limit=10):
+    """Log sample transcript translations only; do not change Stash or local data."""
+    return _preview_translation(stash, cfg, plugin_dir, "scene", limit)
 
 
 @_serialize_semantic_write(0)

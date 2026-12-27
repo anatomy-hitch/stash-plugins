@@ -58,7 +58,10 @@ def main():
     c.PLUGIN_ID = c.AI_ID
     c._plugin_dir = c.base_dir(plugin_dir)  # titles made from file names: Better Organizing Tools' record
     mode = args.get("mode")
-    read_only_preview = mode in ("text_semantics_preview", "text_semantics_preview_caption_translation")
+    read_only_preview = mode in (
+        "text_semantics_preview", "text_semantics_transcribe_preview",
+        "text_semantics_preview_caption_translation", "text_semantics_preview_transcript_translation",
+    )
     if not read_only_preview:
         carry_over(plugin_dir)
     # keep the night runner going when a night option is on (e.g. "Body tags
@@ -92,9 +95,17 @@ def main():
             if "custom_fields" not in scene_fields or "custom_fields" not in input_fields:
                 raise c.NotReady("this Stash version does not support Scene.custom_fields and sceneUpdateInput.custom_fields; upgrade Stash before transcribing scenes")
             ts.transcribe_scene_audio(stash, cfg, plugin_dir)
+            if cfg.get("text_semantics_translate_transcripts"):
+                ts.translate_scene_transcripts(stash, cfg, plugin_dir)
         elif mode == "text_semantics_transcribe_preview":
             import text_semantics as ts
             ts.transcribe_scene_audio(stash, cfg, plugin_dir, preview=True, limit=10)
+        elif mode == "text_semantics_preview_caption_translation":
+            import text_semantics as ts
+            ts.preview_caption_translations(stash, cfg, plugin_dir, limit=10)
+        elif mode == "text_semantics_preview_transcript_translation":
+            import text_semantics as ts
+            ts.preview_transcript_translations(stash, cfg, plugin_dir, limit=10)
         elif mode == "text_semantics_translate_transcripts":
             import text_semantics as ts
             schema = stash.call('{ sceneType: __type(name:"Scene") { fields { name } } updateType: __type(name:"SceneUpdateInput") { inputFields { name } } }')
@@ -109,9 +120,6 @@ def main():
         elif mode == "text_semantics_preview":
             import text_semantics as ts
             ts.evaluate_captions(stash, cfg, plugin_dir, preview=True, limit=10)
-        elif mode == "text_semantics_preview_caption_translation":
-            import text_semantics as ts
-            ts.preview_caption_translations(stash, cfg, plugin_dir, limit=10)
         elif mode == "text_semantics_feedback":
             import text_semantics as ts
             decisions = args.get("decisions")

@@ -709,6 +709,37 @@ def _transcribe_audio(url, audio, duration):
     return _text(result.get("text")), _text(result.get("language"))
 
 
+def _scene_transcription_parallelism(stash):
+    """Read Stash's scan/generation worker count, falling back on older APIs."""
+    try:
+        general = stash.call("{ configuration { general { parallelTasks } } }")["configuration"]["general"] or {}
+        return max(1, int(general.get("parallelTasks") or 1))
+    except Exception as exc:
+        _log("warning", "Could not read Stash's parallel task setting; audio transcription will use one worker: %s" % exc)
+        return 1
+
+
+def _transcribe_scene_worker(url, ffmpeg, path, duration):
+    """Extract and transcribe one scene; Stash API updates stay on the caller thread."""
+    try:
+        proc = subprocess.run(
+            [ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-i", path,
+             "-map", "0:a:0", "-vn", "-sn", "-dn", "-map_metadata", "-1", "-ac", "1", "-ar", "16000",
+             "-c:a", "flac", "-f", "flac", "pipe:1"],
+            capture_output=True, timeout=max(300, min(24 * 60 * 60, int(duration * 1.5 + 300))))
+        if proc.returncode != 0 or not proc.stdout:
+            message = proc.stderr.decode(errors="replace").strip() or "ffmpeg found no audio stream"
+            if "matches no streams" in message.lower() or "does not contain any stream" in message.lower():
+                return {"kind": "no_audio"}
+            return {"kind": "error", "error": "audio extraction failed: " + message}
+        transcript, language = _transcribe_audio(url, proc.stdout, duration)
+        if not transcript:
+            return {"kind": "empty"}
+        return {"kind": "transcript", "text": transcript, "language": language}
+    except Exception as exc:
+        return {"kind": "error", "error": str(exc)}
+
+
 def _custom_field_map(value):
     if isinstance(value, list):
         return {row.get("name"): row.get("value") for row in value if isinstance(row, dict)}
@@ -743,99 +774,135 @@ def transcribe_scene_audio(stash, cfg, plugin_dir, *, preview=False, limit=None)
     core = __import__("btt_core")
     ffmpeg = core.ffmpeg_path(stash)
     ffprobe = _ffprobe_path(ffmpeg)
+    parallel_tasks = _scene_transcription_parallelism(stash)
     total = stash.call("{ findScenes(filter: {per_page: 0}) { count } }")["findScenes"]["count"] or 0
     page_size = 40
     done = skipped = no_audio = failed = processed = 0
     _report_progress.last_log = 0
     found_label = "transcript previews logged" if preview else "transcripts saved"
     action = "previewing up to %d scene(s)" % limit if preview and limit else "transcribing scenes"
-    _log("info", "Scene audio transcription %s with Faster-Whisper %s (CPU int8)." %
-         (action, model_size))
+    _log("info", "Scene audio transcription %s with Faster-Whisper %s (CPU int8; %d parallel task(s), matching Stash's scan/generation setting)." %
+         (action, model_size, parallel_tasks))
     if not ffprobe:
         _log("info", "ffprobe is unavailable; FFmpeg will detect scenes without audio during extraction.")
     audio_candidates = 0
-    for offset in range(0, total, page_size):
-        scenes = stash.call(
-            "query($f: FindFilterType) { findScenes(filter: $f) { scenes { id title files { path duration } custom_fields } } }",
-            {"f": {"per_page": page_size, "page": offset // page_size + 1}})["findScenes"]["scenes"]
-        for scene in scenes:
-            processed += 1
-            scene_id = str(scene["id"])
-            fields = _custom_field_map(scene.get("custom_fields"))
-            if _text(fields.get("transcript")):
-                skipped += 1
-                _report_progress(processed, total, "Audio transcription", done,
-                                 unit="scene", found_label=found_label)
-                continue
-            media = (scene.get("files") or [None])[0] or {}
-            path = media.get("path")
-            duration = float(media.get("duration") or 0)
-            if not path:
-                skipped += 1
-                _report_progress(processed, total, "Audio transcription", done,
-                                 unit="scene", found_label=found_label)
-                continue
-            audio_candidates += 1
-            has_audio = _has_audio_stream(ffprobe, path)
-            if has_audio is False:
-                no_audio += 1
-                _log("info", "Scene %s (%s) has no audio stream; skipped by ffprobe." %
-                     (scene_id, scene.get("title") or ""))
-                _report_progress(processed, total, "Audio transcription", done,
-                                 unit="scene", found_label=found_label)
-                if limit is not None and audio_candidates >= limit:
-                    break
-                continue
+    pending = {}
+    executor = None
+
+    def record_result(scene, result):
+        nonlocal done, skipped, no_audio, failed, processed
+        scene_id = str(scene["id"])
+        title = scene.get("title") or ""
+        kind = result.get("kind")
+        if kind == "no_audio":
+            no_audio += 1
+            _log("info", "Scene %s (%s) has no audio stream; skipped." % (scene_id, title))
+        elif kind == "error":
+            failed += 1
+            _log("warning", "Scene %s (%s): transcription failed: %s" %
+                 (scene_id, title, result.get("error") or "unknown error"))
+        elif kind == "empty":
+            skipped += 1
+            _log("info", "Scene %s (%s) produced no transcript text." % (scene_id, title))
+        else:
+            transcript = result["text"]
+            transcript_language = result.get("language") or ""
+            if preview:
+                done += 1
+                excerpt = " ".join(transcript.split())
+                if len(excerpt) > 240:
+                    excerpt = excerpt[:237].rstrip() + "..."
+                _log("info", "Transcript preview for scene %s (%s; language %s): %s" %
+                     (scene_id, title, transcript_language or "unknown", excerpt))
+            else:
+                try:
+                    stash.call("mutation($input: SceneUpdateInput!) { sceneUpdate(input: $input) { id } }",
+                               {"input": {"id": scene_id,
+                                          "custom_fields": {"partial": {
+                                              "transcript": transcript,
+                                              "transcript_lang": transcript_language,
+                                          }}}})
+                    done += 1
+                except Exception as exc:
+                    failed += 1
+                    _log("warning", "Scene %s (%s): transcript could not be saved: %s" %
+                         (scene_id, title, exc))
+        processed += 1
+        _report_progress(processed, total, "Audio transcription", done,
+                         unit="scene", found_label=found_label)
+
+    def collect_completed(wait_for_one=False):
+        if not pending:
+            return
+        if wait_for_one:
+            completed, _ = concurrent.futures.wait(
+                pending, return_when=concurrent.futures.FIRST_COMPLETED)
+        else:
+            completed = {future for future in pending if future.done()}
+        for future in completed:
+            scene = pending.pop(future)
             try:
-                proc = subprocess.run(
-                    [ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-i", path,
-                     "-map", "0:a:0", "-vn", "-sn", "-dn", "-map_metadata", "-1", "-ac", "1", "-ar", "16000",
-                     "-c:a", "flac", "-f", "flac", "pipe:1"],
-                    capture_output=True, timeout=max(300, min(24 * 60 * 60, int(duration * 1.5 + 300))))
-                if proc.returncode != 0 or not proc.stdout:
-                    message = proc.stderr.decode(errors="replace").strip() or "ffmpeg found no audio stream"
-                    if "matches no streams" in message.lower() or "does not contain any stream" in message.lower():
-                        no_audio += 1
-                        _log("info", "Scene %s (%s) has no audio stream; skipped." % (scene_id, scene.get("title") or ""))
-                    else:
-                        failed += 1
-                        _log("warning", "Scene %s (%s): audio extraction failed: %s" %
-                             (scene_id, scene.get("title") or "", message))
+                result = future.result()
+            except Exception as exc:
+                result = {"kind": "error", "error": str(exc)}
+            record_result(scene, result)
+
+    try:
+        for offset in range(0, total, page_size):
+            scenes = stash.call(
+                "query($f: FindFilterType) { findScenes(filter: $f) { scenes { id title files { path duration } custom_fields } } }",
+                {"f": {"per_page": page_size, "page": offset // page_size + 1}})["findScenes"]["scenes"]
+            for scene in scenes:
+                scene_id = str(scene["id"])
+                fields = _custom_field_map(scene.get("custom_fields"))
+                if _text(fields.get("transcript")):
+                    skipped += 1
+                    processed += 1
+                    _report_progress(processed, total, "Audio transcription", done,
+                                     unit="scene", found_label=found_label)
+                    continue
+                media = (scene.get("files") or [None])[0] or {}
+                path = media.get("path")
+                duration = float(media.get("duration") or 0)
+                if not path:
+                    skipped += 1
+                    processed += 1
+                    _report_progress(processed, total, "Audio transcription", done,
+                                     unit="scene", found_label=found_label)
+                    continue
+                audio_candidates += 1
+                has_audio = _has_audio_stream(ffprobe, path)
+                if has_audio is False:
+                    no_audio += 1
+                    processed += 1
+                    _log("info", "Scene %s (%s) has no audio stream; skipped by ffprobe." %
+                         (scene_id, scene.get("title") or ""))
                     _report_progress(processed, total, "Audio transcription", done,
                                      unit="scene", found_label=found_label)
                     if limit is not None and audio_candidates >= limit:
                         break
                     continue
-                transcript, transcript_language = _transcribe_audio(url, proc.stdout, duration)
-                if not transcript:
-                    skipped += 1
-                    _log("info", "Scene %s (%s) produced no transcript text." %
-                         (scene_id, scene.get("title") or ""))
-                elif preview:
-                    done += 1
-                    excerpt = " ".join(transcript.split())
-                    if len(excerpt) > 240:
-                        excerpt = excerpt[:237].rstrip() + "..."
-                    _log("info", "Transcript preview for scene %s (%s; language %s): %s" %
-                         (scene_id, scene.get("title") or "", transcript_language or "unknown", excerpt))
-                else:
-                    stash.call("mutation($input: SceneUpdateInput!) { sceneUpdate(input: $input) { id } }",
-                               {"input": {"id": scene_id,
-                                          "custom_fields": {"partial": {
-                                              "transcript": transcript,
-                                              "transcript_lang": transcript_language or "",
-                                          }}}})
-                    done += 1
-            except Exception as exc:
-                failed += 1
-                _log("warning", "Scene %s (%s): transcription failed: %s" %
-                     (scene_id, scene.get("title") or "", exc))
-            _report_progress(processed, total, "Audio transcription", done,
-                             unit="scene", found_label=found_label)
+
+                if executor is None:
+                    _log("info", "Preparing Faster-Whisper %s before starting scene workers. The first run may take longer while model weights download; this happens once on a single thread." % model_size)
+                    try:
+                        _json(url + "/asr/warmup", {"workers": parallel_tasks}, timeout=1800)
+                    except Exception as exc:
+                        raise RuntimeError("Could not prepare the Faster-Whisper model before parallel transcription: %s" % exc) from exc
+                    executor = concurrent.futures.ThreadPoolExecutor(max_workers=parallel_tasks)
+
+                pending[executor.submit(_transcribe_scene_worker, url, ffmpeg, path, duration)] = scene
+                if len(pending) >= parallel_tasks:
+                    collect_completed(wait_for_one=True)
+                if limit is not None and audio_candidates >= limit:
+                    break
             if limit is not None and audio_candidates >= limit:
                 break
-        if limit is not None and audio_candidates >= limit:
-            break
+        while pending:
+            collect_completed(wait_for_one=True)
+    finally:
+        if executor is not None:
+            executor.shutdown(wait=True)
     if preview:
         _log("info", "Scene audio transcription preview finished: %d transcript excerpt(s) logged; %d scene(s) already transcribed or empty; %d scene(s) without audio; %d failure(s). No transcripts were saved." %
              (done, skipped, no_audio, failed))

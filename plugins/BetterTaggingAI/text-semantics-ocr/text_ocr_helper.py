@@ -31,7 +31,8 @@ ENGINE = RapidOCR()
 ENGINE_LOCK = threading.Lock()
 ASR_MODEL_SIZE = "tiny"
 ASR_ENGINE = None
-ASR_LOCK = threading.Lock()
+ASR_WORKERS = 1
+ASR_INIT_LOCK = threading.Lock()
 
 
 def _asr_ready():
@@ -77,12 +78,19 @@ def _prepare_pyav_compatibility():
         container.close()
 
 
-def _transcriber():
-    global ASR_ENGINE
-    if ASR_ENGINE is None:
-        _prepare_pyav_compatibility()
-        from faster_whisper import WhisperModel
-        ASR_ENGINE = WhisperModel(ASR_MODEL_SIZE, device="cpu", compute_type="int8")
+def _transcriber(workers=None):
+    global ASR_ENGINE, ASR_WORKERS
+    requested = max(1, int(workers or ASR_WORKERS or 1))
+    with ASR_INIT_LOCK:
+        if ASR_ENGINE is None or ASR_WORKERS != requested:
+            _prepare_pyav_compatibility()
+            from faster_whisper import WhisperModel
+            cpu_threads = max(1, (os.cpu_count() or requested) // requested)
+            print("text-semantics-ocr: loading Faster-Whisper %s for %d parallel scene(s) (%d CPU thread(s) each)." %
+                  (ASR_MODEL_SIZE, requested, cpu_threads), flush=True)
+            ASR_ENGINE = WhisperModel(ASR_MODEL_SIZE, device="cpu", compute_type="int8",
+                                      num_workers=requested, cpu_threads=cpu_threads)
+            ASR_WORKERS = requested
     return ASR_ENGINE
 
 
@@ -105,11 +113,26 @@ class Handler(BaseHTTPRequestHandler):
                                  "langdetect": True,
                                  "faster_whisper": _asr_ready(),
                                  "asr_model": ASR_MODEL_SIZE,
+                                 "asr_workers": ASR_WORKERS,
                                  "version": str(getattr(rapidocr, "__version__", "installed"))})
         else:
             self.send_json(404, {"error": "not found"})
 
     def do_POST(self):
+        if self.path == "/asr/warmup":
+            length = int(self.headers.get("Content-Length", "0"))
+            if length <= 0 or length > 1024:
+                return self.send_json(400, {"error": "warmup request is empty or too large"})
+            try:
+                request = json.loads(self.rfile.read(length).decode("utf-8"))
+                workers = max(1, int(request.get("workers") or 1))
+                _transcriber(workers)
+                return self.send_json(200, {"ok": True, "asr_model": ASR_MODEL_SIZE,
+                                            "asr_workers": ASR_WORKERS})
+            except Exception as exc:
+                self.log_message("model warmup failed: %s", exc)
+                traceback.print_exc()
+                return self.send_json(500, {"error": str(exc)})
         if self.path == "/detect":
             length = int(self.headers.get("Content-Length", "0"))
             if length <= 0 or length > MAX_BODY:
@@ -138,10 +161,9 @@ class Handler(BaseHTTPRequestHandler):
                             raise ValueError("audio upload ended before its declared length")
                         audio_file.write(chunk)
                         remaining -= len(chunk)
-                with ASR_LOCK:
-                    engine = _transcriber()
-                    segments, info = engine.transcribe(path, beam_size=5, vad_filter=True)
-                    text = "".join(segment.text for segment in segments).strip()
+                engine = _transcriber()
+                segments, info = engine.transcribe(path, beam_size=5, vad_filter=True)
+                text = "".join(segment.text for segment in segments).strip()
                 language = _detect_language(text) or str(info.language or "")
                 return self.send_json(200, {"text": text, "language": language})
             except Exception as exc:

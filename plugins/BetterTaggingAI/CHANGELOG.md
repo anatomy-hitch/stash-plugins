@@ -4,6 +4,11 @@ Newest first. Versions are what Stash shows under Settings → Plugins. The add-
 (`btt_core.py`) with [Better Organizing Tools](../BetterTaggingTools), so some versions only bring
 that plugin's changes.
 
+## 1.13.7 (2026-12-27)
+
+- Text Semantics preview reads the semantic cache in immutable SQLite mode, so opening a WAL database cannot create a shared-memory sidecar.
+- Shared core changes synchronized with Better Organizing Tools 2.7.5.
+
 ## 1.13.6 (2026-12-27)
 
 - Text Semantics previews now avoid Stash updates, local cache writes, settings cache writes, and other persistent plugin data; results go to task logs only.

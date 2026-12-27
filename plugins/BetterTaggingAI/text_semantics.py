@@ -168,6 +168,8 @@ def _db(plugin_dir, *, read_only=False):
     path = os.path.join(plugin_dir, "text_semantics.sqlite3")
     if read_only and os.path.isfile(path):
         uri_path = urllib.parse.quote(os.path.abspath(path).replace("\\", "/"), safe="/:")
+        # immutable avoids SQLite creating a -shm sidecar just to inspect a
+        # WAL database during a log-only preview.
         db = sqlite3.connect("file:%s?mode=ro&immutable=1" % uri_path, uri=True, timeout=180)
         db.execute("PRAGMA query_only=ON")
         db.execute("PRAGMA busy_timeout=180000")
